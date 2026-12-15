@@ -1,9 +1,15 @@
 # Battery / Charging Plan
 
 Status: **Phase 0 image packed** (`build/xnu-recovery-1009-batt.img`, `rubybatt=1`,
-sha1 `7230478672f59d518ca53ba93bc9b73e3b693cb7`). **Phases 1+2 implemented** on the
-`battery` branch: `1014-a34-mt6360-charger.patch` + `1015-a34-batt-soc.patch`
-(see "Implementation" below). Awaiting CI build and on-device tests.
+sha1 `7230478672f59d518ca53ba93bc9b73e3b693cb7`). **Phases 1+2 implemented and
+built**: patches `1014-a34-mt6360-charger` + `1015-a34-batt-soc` on branch
+`battery` (d5649ac; CI run 49642459433 green in 9m25s; kernel in
+`build/xnu-a34-1014/`), packed as `build/xnu-recovery-1014-chg.img` (sha1
+`f952777f171edc78cac1eeadee6483ed77a84b6e`; cmdline = standard +
+`rubybatt=1 a34chg=1 a34batt=1` — the three battery args overflow the
+607-char CommandLine and ride `/chosen/a34-bootargs` via 0990, so this flash
+is also the first on-device test of that path). Awaiting flash. The image
+also carries main's AFBC patches (1007-1009).
 
 ## Why the phone shows a fake 100%
 
