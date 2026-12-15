@@ -1,0 +1,134 @@
+diff --git a/bsd/dev/a34_clocks.c b/bsd/dev/a34_clocks.c
+index adbf30d..87962c3 100644
+--- a/bsd/dev/a34_clocks.c
++++ b/bsd/dev/a34_clocks.c
+@@ -1211,11 +1211,37 @@ a34_battery_report(void)
+ 	a34_charger_heartbeat();   /* A34 (1014): the MT6360 charger, its own a34chg boot-arg */
+ 
+ 	{
++		/* A34 (1016): the gauge's two channels reported independently -
++		 * the SOC channel reads 118% on this untrained gauge and used to
++		 * silence the current channel with it.  Charger-line cadence:
++		 * log on change, else every 6th heartbeat; a failure logs once.
++		 * State encoding: >= 0 last value, -1-rc last error, -2 unknown. */
++		static int last_ma_state = -2;
++		static int last_soc_state = -2;
++		static uint32_t hb;
+ 		int16_t fg_ma = 0;
+ 		uint8_t fg_soc = 0;
+-		if (a34_batt_fg(&fg_ma) == 0 && a34_batt_soc(&fg_soc) == 0) {
+-			printf("A34 BAT: gauge %+dmA, RTC SOC %u%%\n", (int)fg_ma,
+-			    (unsigned)fg_soc);
++		int fg_rc = a34_batt_fg(&fg_ma);
++		int soc_rc = a34_batt_soc(&fg_soc);
++
++		hb++;
++		if (fg_rc == 0) {
++			if ((int)fg_ma != last_ma_state || (hb % 6u) == 0) {
++				printf("A34 BAT: gauge %+dmA\n", (int)fg_ma);
++			}
++			last_ma_state = (int)fg_ma;
++		} else if (fg_rc != ENODEV && last_ma_state != -1 - fg_rc) {
++			printf("A34 BAT: gauge read failed (%d)\n", fg_rc);
++			last_ma_state = -1 - fg_rc;
++		}
++		if (soc_rc == 0) {
++			if ((int)fg_soc != last_soc_state || (hb % 6u) == 0) {
++				printf("A34 BAT: RTC SOC %u%%\n", (unsigned)fg_soc);
++			}
++			last_soc_state = (int)fg_soc;
++		} else if (soc_rc != ENODEV && last_soc_state != -1 - soc_rc) {
++			printf("A34 BAT: RTC SOC read failed (%d)\n", soc_rc);
++			last_soc_state = -1 - soc_rc;
+ 		}
+ 	}
+ 
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 7ec36fd..77a6f0c 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -38,6 +38,14 @@ private:
+ 	int fLastMode;
+ 	uint32_t fNextPollMs;
+ 	bool fFullLatch;
++	/* A34 (1016): coulomb counting.  The MT6359P gauge on this phone is
++	 * untrained (its RTC SOC reads 118%), so track the percentage by
++	 * integrating the measured current, seeded from the best source
++	 * available; the voltage curve stays the fallback and the sanity
++	 * anchor. */
++	double fSocInt;
++	bool fSocSeeded;
++	unsigned fMaStale;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -66,6 +74,9 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fLastOcv = 0;
+ 	fLastExternal = fLastCharging = fLastFull = false;
+ 	fRubyFails = 0;
++	fSocInt = 0.0;
++	fSocSeeded = false;
++	fMaStale = 0;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -257,14 +268,48 @@ SweetBattery::poll(void)
+ 			    (charging != fLastCharging) || (full != fLastFull);
+ 			mv = (unsigned)(((uint64_t)s.ocv_code * 1250u) / 1000u);
+ 			if (mv >= 2800 && mv <= 4600) {
+-				if (full)
++				/* A34 (1016): integrate the current over the interval
++				 * that just elapsed - fNextPollMs still holds it; the
++				 * next interval is set below.  1 mAh = 3.6e6 mA*ms, the
++				 * design capacity is publish()'s 5020.  The gauge SOC
++				 * seeds when it reads; a gauge down for >30 s re-seeds
++				 * from the curve.  The curve stays the fallback and the
++				 * anchor: >15 points of divergence means the integration
++				 * drifted or the sign is wrong, so it wins. */
++				if (have_ma) {
++					if (!fSocSeeded) {
++						fSocInt = have_gsoc ? (double)gsoc :
++						    (double)estimatePercent(mv);
++						fSocSeeded = true;
++					} else {
++						fSocInt += (double)ma * (double)fNextPollMs /
++						    (5020.0 * 3.6e4);
++						if (fSocInt < (double)estimatePercent(mv) - 15.0)
++							fSocInt = (double)estimatePercent(mv) - 15.0;
++						if (fSocInt > (double)estimatePercent(mv) + 15.0)
++							fSocInt = (double)estimatePercent(mv) + 15.0;
++					}
++					fMaStale = 0;
++					if (fSocInt < 1.0)
++						fSocInt = 1.0;
++					if (fSocInt > 100.0)
++						fSocInt = 100.0;
++				} else if (fSocSeeded && ++fMaStale > 6) {
++					fSocSeeded = false;
++				}
++				if (full) {
+ 					fFullLatch = true;
+-				else if (fFullLatch && mv < 4300)
++					fSocInt = 100.0;
++					fSocSeeded = true;
++				} else if (fFullLatch && mv < 4300) {
+ 					fFullLatch = false;
++				}
+ 				percent = (full || (fFullLatch && mv >= 4300)) ?
+ 				    100 : estimatePercent(mv);
+ 				if (have_gsoc && !full)
+ 					percent = gsoc;
++				if (fSocSeeded && !full)
++					percent = (unsigned)fSocInt;
+ 				fNextPollMs = changed ? 2000 : 5000;
+ 				fLastOcv = s.ocv_code;
+ 				fLastExternal = external;
+@@ -273,7 +318,7 @@ SweetBattery::poll(void)
+ 				fHaveSample = true;
+ 				fRubyFails = 0;
+ 				publish(percent, mv, have_ma ? (int)ma : 0, external,
+-				    external, charging, full, true, false);
++				    external, charging, full, true, have_ma);
+ 				return;
+ 			}
+ 		}
