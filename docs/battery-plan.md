@@ -217,9 +217,28 @@ pulled with `pull-log.sh` (`build/log-1014-chg.txt`, kept out of git):
   exactly as designed); charging/discharging flips tracked CHG_STAT.
 - **1016** adds the split gauge lines (fg and soc reported independently) and
   coulomb counting (integrate measured current into a tracked SOC, seeded
-  from the best source, curve +/-15 as anchor). Next boot reported 65% -
-  coulomb integration or a genuine +20 mV trickle; the split lines will say
-  which. Discharge-direction check (unplug ~5 min) in progress.
+  from the best source, curve +/-15 as anchor). Its boot (`build/log-
+  1016-coulomb.txt`) verified everything end to end:
+  - boot publish 51% at 3856 mV - the voltage estimate while pwrap was still
+    down at the first poll (correct bootstrap; the gauge/coulomb paths need
+    it).
+  - **FGADC verified**: gauge currents -193 to -1400 mA (iOS load), correct
+    sign, zero read failures all session.
+  - **the gauge's RTC SOC now reads 78%** (`RTC_AL_MTH` valid): TWRP's vendor
+    fg driver updated it between sessions (118% -> 78%). Valid, so it seeds
+    the coulomb tracker at 78 - and the +/-15 anchor (the curve at 3856 mV
+    says 51) clamps the tracked SOC to 66: the UI showed 65-66. The anchor
+    mediating an untrained gauge (78) against the voltage evidence (51) is
+    exactly its job.
+  - **unplug test**: 65 -> 63 at the integrated rate (~-900 mA, ~1.5-2%
+    per 5 min) - the percentage moves with net current in both directions.
+  - charger regression clean: programming + readback identical to 1014
+    (CTRL2=1b CTRL3=22 CTRL4=5a CTRL6=0b CTRL7=4c CTRL9=1c); three charging
+    segments at ibus 412 mA.
+  - The remaining tension is the untrained gauge itself: its raw SOC (78)
+    disagrees with the voltage curve (51 at 3856 mV). Either train it (full
+    charge + rest, which TWRP's driver half-did) or keep trusting the curve +
+    coulomb counting - the anchor already keeps either choice honest.
 
 TWRP reference data (the vendor driver running on the same hardware, from
 TWRP's own dmesg): CHG_EN=1, CHG_STATUS=progress, CHG_CTRL2=0x1b, ICHG/AICR
