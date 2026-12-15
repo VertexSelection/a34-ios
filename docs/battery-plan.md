@@ -1,7 +1,9 @@
 # Battery / Charging Plan
 
 Status: **Phase 0 image packed** (`build/xnu-recovery-1009-batt.img`, `rubybatt=1`,
-sha1 `7230478672f59d518ca53ba93bc9b73e3b693cb7`). Phase 1/2 implementation queued.
+sha1 `7230478672f59d518ca53ba93bc9b73e3b693cb7`). **Phases 1+2 implemented** on the
+`battery` branch: `1014-a34-mt6360-charger.patch` + `1015-a34-batt-soc.patch`
+(see "Implementation" below). Awaiting CI build and on-device tests.
 
 ## Why the phone shows a fake 100%
 
@@ -139,6 +141,54 @@ estimation, learned `AppleRawMaxCapacity` from full-charge events, cycle count
   ~330–340, ~2200–2450; `adc` node in live.dts.)
 - SIOP gauge auth (deferred; FGADC is sufficient).
 - Ruby's 0xE7 bit4 = external-power assumption on the A34. (Phase 1 cross-check.)
+
+## Implementation (1014/1015, branch `battery`)
+
+**1014-a34-mt6360-charger** — new `bsd/dev/a34_charger.c/.h` (registered in
+bsd/conf/files after ruby_battery.c), on the proven ruby I2C5 path (same PA
+bases 0x10005000/0x11d40000, shared IOLock via `ruby_i2c5_*`, own bus struct;
+A34 touch is on I2C0 so no contention expected). Boot-arg `a34chg` (default 0:
+module inert):
+- `1`: one-shot register dump (CTRL1-14, DEV_INFO, AICC, DEVTYPE, USB, STAT,
+  FOD, BATADC, ADCCFG/EN2/RPT, CTRL19/FODCTL/CTRL20, STAT1-5), then programs
+  the device-tree values and enables: ICHG idx 19 (2000 mA) in CHG_CTRL7[7:2],
+  AICR idx 8 (500 mA) in CHG_CTRL3[7:2], MIVR idx 5 (4.4 V) in CHG_CTRL6[7:1],
+  VOREG idx 45 (4.35 V) in CHG_CTRL4[7:1], IEOC idx 1 (150 mA) + EOC_EN in
+  CHG_CTRL9[7:4]/[3], then CHG_CTRL2 bit0 CHG_EN + bit4 TE_EN (RMW, other bits
+  kept — CFO_EN/IINLMTSEL survive), reads all six back and logs. Then samples
+  every heartbeat: VBAT via 0x52/0x53 (mV = raw*1250/1000) and IBAT/IBUS/
+  VBUS/VSYS via the charger's own ADC (mt6360-adc.c trigger: PREFERCH
+  0x35A[7:4], 0x356 = ADCEN|chan|wait, poll 0x35A-0x35C until the reported
+  channel matches; scales 1250/6250 mV and 2500 mA per 1000), logging
+  "A34 CHG:" on change or every 6th heartbeat.
+- `2`: dump + sampling, no writes at all.
+- CHGENB: the A34's DTS has no chgenb-gpios, so it is neither driven nor read.
+  If charging never starts with CHG_EN=1 and VBUS present, PIO 27 is the
+  suspect.
+- Hooked into a34_clocks.c's `a34_battery_report()` before its a34bat
+  early-return, so it works with any a34bat setting.
+- Vendor reference state (Android, recon dmesg): CHG_CTRL2 0x1b, ICHG 3 A,
+  AICR 550 mA, MIVR 4.4 V, CV 4.42 V, IEOC 450 mA. Ours are the DTS defaults
+  (safe); Android's fast values are a follow-up option.
+
+**1015-a34-batt-soc** — MT6359P fuel gauge, boot-arg `a34batt` (default 0):
+- `a34_batt_fg()` in a34_clocks.c: the HackiOS/redwood latch sequence on
+  FGADC_CON1 0xd0a (RMW keeping every bit except latch request/clear/latched,
+  so Android's charge-counter reset bits survive — resolves 0929's shared-bit
+  warning), reads signed FGADC_CUR_CON0 0xd8a, mA = count * 763 / 1000
+  (250 mV / 65536 / 5 mOhm). `a34_batt_soc()`: RTC_AL_MTH 0x5aa[14:8].
+- SweetBattery.cpp (fRuby branch): the real current overrides the charging
+  flag (|I| > 50 mA), the gauge SOC replaces the voltage estimate when valid
+  and not full; publish() now carries ma. Any failure falls back to the MT6360
+  path unchanged.
+- Heartbeat: "A34 BAT: gauge ±NmA, RTC SOC N%" line when a34batt=1.
+- Follow-ups: charge-counter (0xd14/0xd16) integration for SOC drift; WDT feed
+  if CHG_CTRL13 bit7 is set by LK; temperature.
+
+**Test images**: Phase 0 = `build/xnu-recovery-1009-batt.img` (rubybatt=1,
+kernel 1009 — answers "does LK leave the charger on?" and proves the I2C5
+path). Phases 1+2 = the `battery` branch CI build packed with
+`rubybatt=1 a34chg=1 a34batt=1`.
 
 ## References
 

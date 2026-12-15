@@ -1,0 +1,506 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 04cda08..c3ac355 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -128,6 +128,7 @@ bsd/dev/sweet_goodix_spi.c		standard
+ bsd/dev/ruby_usb.c			standard
+ bsd/dev/ruby_probe.c			standard
+ bsd/dev/ruby_battery.c			standard
++bsd/dev/a34_charger.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/a34_charger.c b/bsd/dev/a34_charger.c
+new file mode 100644
+index 0000000..3ee61af
+--- /dev/null
++++ b/bsd/dev/a34_charger.c
+@@ -0,0 +1,418 @@
++/*
++ * A34 (1014): MT6360 charger control on I2C5.
++ *
++ * Ruby's ruby_battery.c reads the MT6360 (VBAT 0x52, CHG_STAT 0x4a,
++ * CHRDET/FOD 0xe7, USB_STATUS1 0x27) but never writes to it, and nothing
++ * else in this kernel configures the charger: whether the battery charges
++ * under iOS depends on what LK left programmed (the lk_charger node of the
++ * device tree: ac 2.05 A, input 3.2 A).  Android's own driver
++ * (mt6360_pmu_chg.c, research/battery/) enables charging with CHG_CTRL2
++ * bit 0 (CHG_EN; OPA_MODE, CHG_CTRL1 bit 0, is OTG, not charge), programs
++ * ICHG/AICR/MIVR/VOREG/IEOC, and reads VBUS/IBUS/VSYS/VBAT/IBAT through
++ * the charger's own ADC.  The trigger sequence is mt6360-adc.c's: prefer a
++ * channel (0x35a[7:4]), then 0x356 = ADCEN|channel|wait, poll 0x35a-0x35c
++ * until the reported channel matches; scales 1250 (6250 for VBUSDIV5) per
++ * 1000 for volts, 2500 per 1000 for currents (1900 for IBUS when AICR is
++ * below 400 mA, which the A34's 500 mA setting is not).  What Android
++ * leaves on this phone (recon/android-DYG1/dmesg.txt): CHG_CTRL2 0x1b,
++ * ICHG 3 A, AICR 550 mA, MIVR 4.4 V, CV 4.42 V, IEOC 450 mA, charging.
++ *
++ * Boot-arg a34chg (default 0: this module does nothing):
++ *   1 = dump the charger registers once, program the device tree's values
++ *       (ichg 2 A, aicr 500 mA, mivr 4.4 V, cv 4.35 V, ieoc 150 mA + EOC,
++ *       CHG_EN + TE_EN), read them back, then sample every heartbeat and
++ *       log on change.
++ *   2 = the same dump and sampling, no writes at all.
++ *
++ * The bus is the proven ruby path: GPIO bit-bang I2C5 at 0x10005000 /
++ * 0x11d40000, the shared IOLock (ruby_i2c5_*), A34's touch is on I2C0 so
++ * no contention is expected.  Ruby's discipline: a failed read keeps the
++ * last valid sample and nothing is ever published as 0.  Writes are
++ * limited to charger control registers - no rails, no PMIC, and no GPIO
++ * configuration beyond the I2C5 pin takeover ruby_i2c_take/release does.
++ * The A34's device tree has no chgenb-gpios, so CHGENB (PIO 27 on the
++ * reference design) is neither driven nor read here.
++ *
++ * Register addresses are the 8-bit MFD form (research/battery/mt6360.h);
++ * the vendor driver's 0x3xx form is the same register +0x300 (16-bit
++ * extended addressing).  CHG_STAT: 0 ready, 1 progress, 2 done, 3 fault.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++#include "a34_charger.h"
++#include "ruby_hal.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define AC_GPIO_PA        0x10005000u
++#define AC_IOCFG_PA       0x11d40000u
++#define AC_REG_SIZE       0x1000u
++#define AC_I2C_ADDR       0x34u
++
++/* Charger registers, 8-bit MFD form (the vendor's 0x3xx = +0x300). */
++#define AC_DEV_INFO       0x00u   /* [7:4] vendor: 0x5 = MT6360 */
++#define AC_CHG_CTRL1      0x11u   /* [0] OPA_MODE (OTG), [2] HZ_EN, [3] FSLP */
++#define AC_CHG_CTRL2      0x12u   /* [0] CHG_EN, [1] CFO_EN, [3:2] IINLMTSEL, [4] TE_EN */
++#define AC_CHG_CTRL3      0x13u   /* [7:2] AICR, [0] ILIM_EN */
++#define AC_CHG_CTRL4      0x14u   /* [7:1] VOREG (CV) */
++#define AC_CHG_CTRL5      0x15u
++#define AC_CHG_CTRL6      0x16u   /* [7:1] MIVR */
++#define AC_CHG_CTRL7      0x17u   /* [7:2] ICHG */
++#define AC_CHG_CTRL8      0x18u
++#define AC_CHG_CTRL9      0x19u   /* [7:4] IEOC, [3] EOC_EN */
++#define AC_CHG_CTRL10     0x1au
++#define AC_CHG_CTRL11     0x1bu
++#define AC_CHG_CTRL12     0x1cu
++#define AC_CHG_CTRL13     0x1du
++#define AC_CHG_CTRL14     0x1eu
++#define AC_AICC_RESULT    0x21u
++#define AC_DEVICE_TYPE    0x22u
++#define AC_USB_STATUS1    0x27u   /* [6:4] charger type */
++#define AC_CHG_STAT       0x4au   /* [7:6] charge state */
++#define AC_ADC_BAT_H      0x52u   /* +0x53: battery ADC; mV = raw*1250/1000 */
++#define AC_ADC_CONFIG     0x56u   /* 16-bit: [15] ADCEN, [11] wait, [ch] channel */
++#define AC_ADC_EN2        0x57u
++#define AC_ADC_RPT1       0x5au   /* +0x5b/0x5c: [0]&0x0f reported channel, [1:0] data */
++#define AC_ADC_RPT2       0x5bu
++#define AC_ADC_RPT3       0x5cu
++#define AC_ADC_RPT_ORG1   0x5du
++#define AC_ADC_RPT_ORG2   0x5eu
++#define AC_CHG_CTRL19     0x61u
++#define AC_FOD_CTRL       0x65u
++#define AC_CHG_CTRL20     0x66u
++#define AC_CHG_STAT1      0xe0u
++#define AC_CHG_STAT2      0xe1u
++#define AC_CHG_STAT4      0xe3u
++#define AC_CHG_STAT5      0xe4u
++#define AC_FOD_STAT       0xe7u   /* [4] power ready (ruby's "external") */
++
++/* ADC channels (mt6360-adc.c). */
++#define AC_CHAN_VBUSDIV5  1u
++#define AC_CHAN_VSYS      3u
++#define AC_CHAN_IBUS      5u
++#define AC_CHAN_IBAT      6u
++
++/*
++ * Device-tree tuning (recon/android-DYG1/live.dts mt6360@34/chg) ->
++ * register indices: (value - min) / step.  ICHG min 100 mA step 100 mA;
++ * AICR min 100 mA step 50 mA; MIVR min 3.9 V step 100 mV; VOREG min
++ * 3.9 V step 10 mV; IEOC min 100 mA step 50 mA.  Android runs hotter
++ * than this (3 A / 550 mA / 4.42 V / 450 mA); these are the safe values.
++ */
++#define AC_ICHG_IDX       19u     /* 2000 mA */
++#define AC_AICR_IDX       8u      /* 500 mA */
++#define AC_MIVR_IDX       5u      /* 4.4 V */
++#define AC_CV_IDX         45u     /* 4.35 V */
++#define AC_IEOC_IDX       1u      /* 150 mA */
++
++static vm_offset_t ac_gpio, ac_cfg;
++static struct ruby_i2c_bus ac_bus;
++static bool ac_ready, ac_init_attempted;
++static uint32_t ac_mode;
++static bool ac_mode_parsed, ac_dumped;
++static struct a34_chg_sample ac_last;
++static bool ac_last_valid;
++static uint32_t ac_hb_count;
++
++/* ---- I2C helpers: the ruby primitives are byte-oriented ---- */
++
++static int
++ac_write(struct ruby_i2c_bus *b, uint8_t reg, uint8_t val)
++{
++	int ack;
++
++	if (!ruby_i2c_start(b))
++		return ETIMEDOUT;
++	if ((ack = ruby_i2c_write_byte(b, (uint8_t)(AC_I2C_ADDR << 1))) != 1)
++		goto out;
++	if ((ack = ruby_i2c_write_byte(b, reg)) != 1)
++		goto out;
++	if ((ack = ruby_i2c_write_byte(b, val)) != 1)
++		goto out;
++	ruby_i2c_stop(b);
++	return 0;
++out:
++	ruby_i2c_stop(b);
++	return ack < 0 ? ETIMEDOUT : ENXIO;
++}
++
++static int
++ac_write16(struct ruby_i2c_bus *b, uint8_t reg, uint16_t val)
++{
++	int ack;
++
++	if (!ruby_i2c_start(b))
++		return ETIMEDOUT;
++	if ((ack = ruby_i2c_write_byte(b, (uint8_t)(AC_I2C_ADDR << 1))) != 1)
++		goto out;
++	if ((ack = ruby_i2c_write_byte(b, reg)) != 1)
++		goto out;
++	if ((ack = ruby_i2c_write_byte(b, (uint8_t)(val >> 8))) != 1)
++		goto out;
++	if ((ack = ruby_i2c_write_byte(b, (uint8_t)val)) != 1)
++		goto out;
++	ruby_i2c_stop(b);
++	return 0;
++out:
++	ruby_i2c_stop(b);
++	return ack < 0 ? ETIMEDOUT : ENXIO;
++}
++
++static int
++ac_rmw(struct ruby_i2c_bus *b, uint8_t reg, uint8_t mask, uint8_t val)
++{
++	uint8_t old = 0;
++
++	if (ruby_i2c_read_regs(b, AC_I2C_ADDR, reg, &old, 1) != 0)
++		return ENXIO;
++	return ac_write(b, reg, (uint8_t)((old & (uint8_t)~mask) | (val & mask)));
++}
++
++/* One ADC conversion (mt6360-adc.c's sequence): raw 16 bits, or an error. */
++static int
++ac_adc(struct ruby_i2c_bus *b, uint8_t chan, uint16_t *raw)
++{
++	uint8_t rpt[3] = { 0, 0, 0 };
++	uint16_t cfg;
++	int i;
++
++	if (ac_rmw(b, AC_ADC_RPT1, 0xf0u, (uint8_t)(chan << 4)) != 0)
++		return ENXIO;
++	cfg = (uint16_t)((1u << 15) | (1u << 11) | (1u << chan));
++	if (ac_write16(b, AC_ADC_CONFIG, cfg) != 0)
++		return ENXIO;
++	for (i = 0; i < 60; i++) {
++		if (ruby_i2c_read_regs(b, AC_I2C_ADDR, AC_ADC_RPT1, rpt, 3) == 0 &&
++		    (rpt[0] & 0x0fu) == chan) {
++			*raw = (uint16_t)(((uint16_t)rpt[1] << 8) | rpt[2]);
++			/* Keep the ADC enabled, no preferred channel. */
++			(void)ac_write16(b, AC_ADC_CONFIG, 1u << 15);
++			(void)ac_rmw(b, AC_ADC_RPT1, 0xf0u, 0xf0u);
++			return 0;
++		}
++		delay(2);
++	}
++	(void)ac_write16(b, AC_ADC_CONFIG, 1u << 15);
++	(void)ac_rmw(b, AC_ADC_RPT1, 0xf0u, 0xf0u);
++	return ETIMEDOUT;
++}
++
++/* ---- one-shot dump, and the programming when a34chg=1 ---- */
++
++static void
++ac_dump_and_program(void)
++{
++	static const char *const stat_name[] = { "ready", "progress", "done", "fault" };
++	static const char *const usb_name[] = { "novbus", "under", "sdp", "sdpnstd", "dcp", "cdp" };
++	uint8_t ctrl[14], dev = 0, aicc = 0, devtype = 0, usb = 0, stat = 0, fod = 0;
++	uint8_t bat[2] = { 0, 0 }, adccfg[2] = { 0, 0 }, en2 = 0, rpt[5] = { 0, 0, 0, 0, 0 };
++	uint8_t c19 = 0, fodctl = 0, c20 = 0, stat1 = 0, stat2 = 0, stat4 = 0, stat5 = 0;
++	uint8_t rb[6] = { 0, 0, 0, 0, 0, 0 };
++	uint32_t i, vbat;
++
++	if (ac_dumped)
++		return;
++	ac_dumped = true;
++	if (ruby_i2c_take(&ac_bus) != 0) {
++		printf("A34 CHG: bus take failed for the dump\n");
++		return;
++	}
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_CTRL1, ctrl,
++	    (uint32_t)sizeof(ctrl));
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_DEV_INFO, &dev, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_AICC_RESULT, &aicc, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_DEVICE_TYPE, &devtype, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_USB_STATUS1, &usb, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_STAT, &stat, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_ADC_BAT_H, bat, 2);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_ADC_CONFIG, adccfg, 2);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_ADC_EN2, &en2, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_ADC_RPT1, rpt, 5);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_CTRL19, &c19, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_FOD_CTRL, &fodctl, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_CTRL20, &c20, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_STAT1, &stat1, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_STAT2, &stat2, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_STAT4, &stat4, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_STAT5, &stat5, 1);
++	(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_FOD_STAT, &fod, 1);
++
++	printf("A34 CHG: dump CTRL1-14 =");
++	for (i = 0; i < sizeof(ctrl); i++)
++		printf(" %02x", ctrl[i]);
++	printf("\nA34 CHG: dump DEV_INFO=%02x AICC=%02x DEVTYPE=%02x USB=%02x STAT=%02x FOD=%02x "
++	    "BATADC=%02x%02x ADCCFG=%02x%02x EN2=%02x RPT=%02x%02x%02x%02x%02x "
++	    "CTRL19=%02x FODCTL=%02x CTRL20=%02x STAT1-5=%02x%02x%02x%02x\n",
++	    dev, aicc, devtype, usb, stat, fod, bat[0], bat[1], adccfg[0], adccfg[1], en2,
++	    rpt[0], rpt[1], rpt[2], rpt[3], rpt[4], c19, fodctl, c20,
++	    stat1, stat2, stat4, stat5);
++	vbat = (((uint32_t)bat[0] << 8) | bat[1]) * 1250u / 1000u;
++	printf("A34 CHG: dev_info=0x%02x (vendor %x%s) CHG_EN=%d TE_EN=%d stat=%s usb=%s "
++	    "vbat=%umV\n", dev, (dev >> 4) & 0xfu,
++	    ((dev >> 4) & 0xfu) == 0x5u ? " = MT6360" : " != MT6360?!",
++	    (ctrl[1] & 1u) ? 1 : 0, (ctrl[1] & 0x10u) ? 1 : 0,
++	    ((stat >> 6) & 3u) < 4u ? stat_name[(stat >> 6) & 3u] : "?",
++	    ((usb >> 4) & 7u) < 6u ? usb_name[(usb >> 4) & 7u] : "?", vbat);
++	if (ac_mode == 1) {
++		/*
++		 * Program the device tree's values, then enable.  CHG_CTRL2
++		 * keeps its other bits (CFO_EN, IINLMTSEL, ...): only CHG_EN
++		 * and TE_EN (en-te in the device tree) are set.  Android's
++		 * vsys-overshoot ramp is not needed at 2 A.
++		 */
++		(void)ac_rmw(&ac_bus, AC_CHG_CTRL7, 0xfcu, (uint8_t)(AC_ICHG_IDX << 2));
++		(void)ac_rmw(&ac_bus, AC_CHG_CTRL3, 0xfcu, (uint8_t)(AC_AICR_IDX << 2));
++		(void)ac_rmw(&ac_bus, AC_CHG_CTRL6, 0xfeu, (uint8_t)(AC_MIVR_IDX << 1));
++		(void)ac_rmw(&ac_bus, AC_CHG_CTRL4, 0xfeu, (uint8_t)(AC_CV_IDX << 1));
++		(void)ac_rmw(&ac_bus, AC_CHG_CTRL9, 0xf8u,
++		    (uint8_t)((AC_IEOC_IDX << 4) | 0x08u));      /* + EOC_EN */
++		(void)ac_rmw(&ac_bus, AC_CHG_CTRL2, 0x11u, 0x11u); /* CHG_EN + TE_EN */
++		(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_CTRL2, &rb[0], 1);
++		(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_CTRL3, &rb[1], 1);
++		(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_CTRL4, &rb[2], 1);
++		(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_CTRL6, &rb[3], 1);
++		(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_CTRL7, &rb[4], 1);
++		(void)ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_CTRL9, &rb[5], 1);
++		printf("A34 CHG: programmed ICHG=2000mA AICR=500mA MIVR=4.4V CV=4.35V "
++		    "IEOC=150mA+EOC CHG_EN=1 TE_EN=1; readback CTRL2=%02x CTRL3=%02x "
++		    "CTRL4=%02x CTRL6=%02x CTRL7=%02x CTRL9=%02x\n",
++		    rb[0], rb[1], rb[2], rb[3], rb[4], rb[5]);
++	}
++	ruby_i2c_release(&ac_bus);
++}
++
++int
++a34_charger_init(uint32_t mode)
++{
++	if (ac_ready)
++		return 0;
++	if (ac_init_attempted)
++		return -1;
++	ac_init_attempted = true;
++	if (ruby_i2c5_lock_init() != 0) {
++		printf("A34 CHG: no IOLock\n");
++		return -1;
++	}
++	if (ruby_i2c5_acquire() != 0) {
++		/* The probe holds I2C5; retry on the next heartbeat. */
++		ac_init_attempted = false;
++		return -1;
++	}
++	ac_gpio = ml_io_map(AC_GPIO_PA, AC_REG_SIZE);
++	ac_cfg = ml_io_map(AC_IOCFG_PA, AC_REG_SIZE);
++	if (!ac_gpio || !ac_cfg) {
++		printf("A34 CHG: I2C5 mapping failed\n");
++		ruby_i2c5_release();
++		return -1;
++	}
++	ruby_i2c_bus_init(&ac_bus, 5, ac_gpio, ac_cfg, "A34 CHG");
++	ac_mode = mode;
++	ac_dump_and_program();
++	ruby_i2c5_release();
++	ac_ready = true;
++	printf("A34 CHG: MT6360 I2C5 ready (a34chg=%u)\n", (unsigned)mode);
++	return 0;
++}
++
++int
++a34_charger_sample(struct a34_chg_sample *s)
++{
++	struct a34_chg_sample cur;
++	uint8_t dev = 0, usb = 0, stat = 0, stat1 = 0, ctrl2 = 0;
++	uint8_t bat[2] = { 0, 0 };
++	uint16_t raw;
++	int e;
++
++	if (s == NULL)
++		return -1;
++	memset(s, 0, sizeof(*s));
++	memset(&cur, 0, sizeof(cur));
++	if (!ac_ready)
++		return -1;
++	if (ruby_i2c5_acquire() != 0)
++		return -1;
++	if (ruby_i2c_take(&ac_bus) != 0) {
++		ruby_i2c5_release();
++		return -1;
++	}
++	e = ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_DEV_INFO, &dev, 1);
++	e |= ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_USB_STATUS1, &usb, 1);
++	e |= ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_STAT, &stat, 1);
++	e |= ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_STAT1, &stat1, 1);
++	e |= ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_CHG_CTRL2, &ctrl2, 1);
++	e |= ruby_i2c_read_regs(&ac_bus, AC_I2C_ADDR, AC_ADC_BAT_H, bat, 2);
++	if (e == 0) {
++		cur.dev_info = dev;
++		cur.usb_status = (usb >> 4) & 7u;
++		cur.chg_stat = (stat >> 6) & 3u;
++		cur.chg_stat1 = stat1;
++		cur.chg_ctrl2 = ctrl2;
++		cur.vbat_mv = (uint16_t)((((uint32_t)bat[0] << 8) | bat[1]) * 1250u / 1000u);
++		cur.valid = 1;
++		/* The charger's own ADC: currents and bus rails.  A timeout
++		 * here leaves -1/0 fields; the basic reads above still stand. */
++		if (ac_adc(&ac_bus, AC_CHAN_IBAT, &raw) == 0)
++			cur.ibat_ma = (int16_t)((uint32_t)raw * 2500u / 1000u);
++		else
++			cur.ibat_ma = -1;
++		if (ac_adc(&ac_bus, AC_CHAN_IBUS, &raw) == 0)
++			cur.ibus_ma = (int16_t)((uint32_t)raw * 2500u / 1000u);
++		else
++			cur.ibus_ma = -1;
++		if (ac_adc(&ac_bus, AC_CHAN_VBUSDIV5, &raw) == 0)
++			cur.vbus_mv = (uint16_t)((uint32_t)raw * 6250u / 1000u);
++		if (ac_adc(&ac_bus, AC_CHAN_VSYS, &raw) == 0)
++			cur.vsys_mv = (uint16_t)((uint32_t)raw * 1250u / 1000u);
++	}
++	ruby_i2c_release(&ac_bus);
++	ruby_i2c5_release();
++
++	if (e != 0)
++		return -1;
++	*s = cur;
++	return 0;
++}
++
++void
++a34_charger_heartbeat(void)
++{
++	struct a34_chg_sample s;
++	static const char *const stat_name[] = { "ready", "progress", "done", "fault" };
++	static const char *const usb_name[] = { "novbus", "under", "sdp", "sdpnstd", "dcp", "cdp" };
++	bool changed;
++
++	if (!ac_mode_parsed) {
++		ac_mode_parsed = true;
++		(void)PE_parse_boot_argn("a34chg", &ac_mode, (int)sizeof(ac_mode));
++	}
++	if (ac_mode == 0)
++		return;
++	if (!ac_ready && a34_charger_init(ac_mode) != 0)
++		return;
++	if (a34_charger_sample(&s) != 0) {
++		if ((++ac_hb_count % 6u) == 1u)
++			printf("A34 CHG: no MT6360 sample (bus busy or read failed)\n");
++		return;
++	}
++	changed = !ac_last_valid || s.chg_stat != ac_last.chg_stat ||
++	    s.usb_status != ac_last.usb_status ||
++	    ((s.chg_ctrl2 ^ ac_last.chg_ctrl2) & 0x11u) != 0u ||
++	    (s.vbat_mv / 10u) != (ac_last.vbat_mv / 10u);
++	ac_last = s;
++	ac_last_valid = true;
++	if (changed || (++ac_hb_count % 6u) == 0u) {
++		printf("A34 CHG: stat=%s usb=%s chg_en=%d te_en=%d vbat=%umV ibat=%dmA "
++		    "ibus=%dmA vbus=%umV vsys=%umV%s\n",
++		    s.chg_stat < 4u ? stat_name[s.chg_stat] : "?",
++		    s.usb_status < 6u ? usb_name[s.usb_status] : "?",
++		    (s.chg_ctrl2 & 1u) ? 1 : 0, (s.chg_ctrl2 & 0x10u) ? 1 : 0,
++		    s.vbat_mv, s.ibat_ma, s.ibus_ma, s.vbus_mv, s.vsys_mv,
++		    changed ? " (changed)" : "");
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+\ No newline at end of file
+diff --git a/bsd/dev/a34_charger.h b/bsd/dev/a34_charger.h
+new file mode 100644
+index 0000000..c72da6f
+--- /dev/null
++++ b/bsd/dev/a34_charger.h
+@@ -0,0 +1,41 @@
++/*
++ * A34 (1014): MT6360 charger state for the battery heartbeat, and (1015)
++ * the MT6359P fuel gauge's current and SOC.  Implemented in
++ * bsd/dev/a34_charger.c (charger) and bsd/dev/a34_clocks.c (gauge).
++ */
++#ifndef A34_CHARGER_H
++#define A34_CHARGER_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct a34_chg_sample {
++	uint8_t dev_info;    /* 0x00 raw: [7:4] vendor nibble, 0x5 = MT6360 */
++	uint8_t usb_status;  /* 0x27[6:4]: 0 NOVBUS 1 UNDER_GOING 2 SDP 3 SDPNSTD 4 DCP 5 CDP */
++	uint8_t chg_stat;    /* 0x4A[7:6]: 0 ready 1 progress 2 done 3 fault */
++	uint8_t chg_stat1;   /* 0xE0 raw */
++	uint8_t chg_ctrl2;   /* 0x12 raw: [0] CHG_EN, [4] TE_EN */
++	uint16_t vbat_mv;    /* 0x52/0x53 * 1250 / 1000; 0 = no sample */
++	uint16_t vbus_mv;    /* VBUSDIV5 * 6250 / 1000; 0 = no sample */
++	uint16_t vsys_mv;    /* VSYS * 1250 / 1000; 0 = no sample */
++	int16_t ibat_ma;     /* IBAT * 2500 / 1000, magnitude; -1 = no sample */
++	int16_t ibus_ma;     /* IBUS * 2500 / 1000, magnitude; -1 = no sample */
++	uint8_t valid;       /* the charger answered and looks like an MT6360 */
++};
++
++int a34_charger_init(uint32_t mode);   /* a34chg: 1 dump+program+enable, 2 read-only */
++int a34_charger_sample(struct a34_chg_sample *s);
++void a34_charger_heartbeat(void);      /* called from a34_battery_report() */
++
++/* A34 (1015): MT6359P fuel gauge (a34batt=1); implemented in a34_clocks.c. */
++int a34_batt_fg(int16_t *ma);          /* signed battery current, mA; 0 on success */
++int a34_batt_soc(uint8_t *pct);        /* gauge SOC % from the PMIC RTC; 0 on success */
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* A34_CHARGER_H */
+\ No newline at end of file
+diff --git a/bsd/dev/a34_clocks.c b/bsd/dev/a34_clocks.c
+index 0d2698c..8a9bd0b 100644
+--- a/bsd/dev/a34_clocks.c
++++ b/bsd/dev/a34_clocks.c
+@@ -103,6 +103,7 @@
+ #include <libkern/libkern.h>
+ 
+ #include "ruby_hal.h"
++#include "a34_charger.h"     /* A34 (1014): MT6360 charger heartbeat */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+@@ -1207,6 +1208,8 @@ a34_battery_report(void)
+ 	uint32_t mv, was = ck_bat_last_mv;
+ 	char change[40] = "";
+ 
++	a34_charger_heartbeat();   /* A34 (1014): the MT6360 charger, its own a34chg boot-arg */
++
+ 	if (ck_pwrap == 0 || ck_bat_on == 0) {
+ 		return;
+ 	}
