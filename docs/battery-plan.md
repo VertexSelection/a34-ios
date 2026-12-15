@@ -196,6 +196,39 @@ kernel 1009 — answers "does LK leave the charger on?" and proves the I2C5
 path). Phases 1+2 = the `battery` branch CI build packed with
 `rubybatt=1 a34chg=1 a34batt=1`.
 
+## On-device results (2026-12-15, kernels 1014 then 1016)
+
+First live boot of the 1014 image (phone in TWRP -> `run-test.sh`), SWEETLOG
+pulled with `pull-log.sh` (`build/log-1014-chg.txt`, kept out of git):
+
+- **0990 overflow path works**: `a34chg=1` parsed from `/chosen/a34-bootargs`
+  (`A34 CHG: MT6360 I2C5 ready (a34chg=1)`).
+- **MT6360 confirmed**: `DEV_INFO=53` (vendor nibble 5) at 0x34 on I2C5;
+  zero I2C read failures all session.
+- **All six charger writes verified by readback**: CTRL2=0x1b (CHG_EN+TE_EN,
+  TWRP's bits preserved by the RMW), CTRL3=0x22 (AICR idx 8 = 500 mA),
+  CTRL4=0x5a (VOREG 45 = 4.35 V), CTRL6=0x0b (MIVR 5 = 4.4 V),
+  CTRL7=0x4c (ICHG 19 = 2 A), CTRL9=0x1c (IEOC 1 + EOC).
+- **Real charging**: VBUS 4.75-4.77 V, IBUS 412 mA (usb=sdp: PC port, 500 mA
+  cap), net IBAT 0-12 mA because the iOS system draws ~= the input: the pack
+  sits in float, which is why the percentage did not move at 61%.
+- **UI honest**: 61% = the OCV curve at 3.91 V (the untrained gauge's RTC SOC
+  reads 118% - `RTC_AL_MTH 0xf601` - and the 1-100% validation rejects it,
+  exactly as designed); charging/discharging flips tracked CHG_STAT.
+- **1016** adds the split gauge lines (fg and soc reported independently) and
+  coulomb counting (integrate measured current into a tracked SOC, seeded
+  from the best source, curve +/-15 as anchor). Next boot reported 65% -
+  coulomb integration or a genuine +20 mV trickle; the split lines will say
+  which. Discharge-direction check (unplug ~5 min) in progress.
+
+TWRP reference data (the vendor driver running on the same hardware, from
+TWRP's own dmesg): CHG_EN=1, CHG_STATUS=progress, CHG_CTRL2=0x1b, ICHG/AICR
+=100 mA (recovery config, AICL active), VBUS 4.975 V, IBUS 38 mA, IBAT
+-403 mA (TWRP load > input), gauge SOC 124% (untrained), Tbat 33.8 C.
+Follow-ups: confirm FGADC via the split lines; wall-charger (DCP) test - the
+SDP port's 500 mA caps net charge; optionally raise aicr/ichg toward
+Android's 3 A/550 mA; cycle count; measured temperature.
+
 ## References
 
 - `research/battery/mt6360_pmu_chg.c` — vendor charger driver (Fede2782
