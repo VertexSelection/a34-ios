@@ -12,10 +12,10 @@ index 04cda08..c3ac355 100644
  bsd/dev/sweet_usb.c			standard
 diff --git a/bsd/dev/a34_charger.c b/bsd/dev/a34_charger.c
 new file mode 100644
-index 0000000..3ee61af
+index 0000000..01dab33
 --- /dev/null
 +++ b/bsd/dev/a34_charger.c
-@@ -0,0 +1,418 @@
+@@ -0,0 +1,420 @@
 +/*
 + * A34 (1014): MT6360 charger control on I2C5.
 + *
@@ -59,11 +59,13 @@ index 0000000..3ee61af
 +#include <sys/param.h>
 +#include <sys/systm.h>
 +#include <sys/errno.h>
++#include <kern/clock.h>      /* A34: delay(); every delay() user in this tree has it */
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
 +#include <libkern/libkern.h>
 +#include "a34_charger.h"
 +#include "ruby_hal.h"
++#include "ruby_battery.h"    /* A34: ruby_i2c5_lock_init/acquire/release */
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +
