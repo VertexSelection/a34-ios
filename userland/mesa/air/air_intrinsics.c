@@ -550,6 +550,25 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_unpack_unorm_4x8(&c->b, a[0]);
       if (air_nir_bit_size(c, in->base.type) == 16)
          r = nir_f2f16(&c->b, r);
+   } else if (!strcmp(op, "pack") && n->num >= 2 &&
+              !strcmp(n->part[1], "unorm4x8")) {
+      /* The mirror of air.unpack.unorm4x8 above, and the intrinsic that made
+       * this frontend refuse air.pack.unorm4x8.v4f16 -- three times in one
+       * SpringBoard boot. Four components of a vector (the .v4f16 of the name,
+       * a half4) become one word of four unsigned-normalised bytes, component
+       * 0 in the LOW byte exactly as unpack reads it, so NIR's pack_32_4x8 is
+       * the operation and not an approximation of it. Each component is clamped
+       * to [0,1], scaled by 255 and rounded to nearest -- Metal's
+       * pack_unorm4x8_from_float -- and the four bytes packed. The corpus only
+       * ever held the unpack direction, so no pack case stood behind the name.
+       */
+      nir_def *x = a[0];
+      if (x->bit_size == 16)
+         x = nir_f2fN(&c->b, x, 32);      /* half4 -> float4; do the rest in f32 */
+      x = nir_fsat(&c->b, x);             /* clamp to [0,1] */
+      x = nir_fmul_imm(&c->b, x, 255.0);  /* -> [0,255] */
+      x = nir_fadd_imm(&c->b, x, 0.5);    /* round to nearest before truncation */
+      r = nir_pack_bits(&c->b, nir_f2uN(&c->b, x, 8), 32);
    } else if (!strcmp(op, "convert")) {
       /* air.convert.<dst sign>.<dst type>.<src sign>.<src type> */
       if (n->num < 5) {
