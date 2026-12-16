@@ -98,6 +98,7 @@ enum {
    MTL_TEXTURE_TYPE_2D = 2, MTL_TEXTURE_TYPE_2D_MULTISAMPLE = 4, MTL_TEXTURE_TYPE_3D = 7,
    MTL_USAGE_SHADER_READ = 1, MTL_USAGE_SHADER_WRITE = 2, MTL_USAGE_RENDER_TARGET = 4,
    MTL_RGBA32_UINT = 123, MTL_RGBA32_SINT = 124, MTL_RGBA32_FLOAT = 125,
+   MTL_RGBA8_UNORM = 70, MTL_BGRA8_UNORM = 80, MTL_BGRA8_UNORM_SRGB = 81,
    /* and the depth formats --draw-depth makes an attachment of. Depth32Float is the
     * default there because it is one plane on both back ends and stores 0.25, 0.5 and
     * 0.75 exactly, so an expected depth and a measured one are comparable with == and
@@ -161,6 +162,8 @@ texel_index(unsigned x, unsigned y, unsigned z)
  */
 static unsigned probe_fill16;
 static bool probe_fill16_given;
+static unsigned probe_fill32;
+static bool probe_fill32_given;
 static float last_pixel[4];
 static unsigned last_word;
 
@@ -690,12 +693,16 @@ run_draw(const char *path, const char *vfunc, const char *func, const char *colo
        * renders INTO: the pixel then comes back as a 16-bit WORD rather than as four
        * numbers, which is the whole point of that direction -- four floats would have
        * gone back out through the same unpacking the write used and said nothing.
+       * The 32-bit byte formats 70, 80 and 81 are accepted the same way and come back
+       * as a 32-bit WORD for the same reason.
        */
-      if (!(v >= 40 && v <= 43) && v != MTL_RGBA32_FLOAT && v != MTL_RGBA32_UINT &&
+      if (!(v >= 40 && v <= 43) && v != MTL_RGBA8_UNORM && v != MTL_BGRA8_UNORM &&
+          v != MTL_BGRA8_UNORM_SRGB && v != MTL_RGBA32_FLOAT && v != MTL_RGBA32_UINT &&
           v != MTL_RGBA32_SINT) {
          fprintf(stderr, "air_metal_test: attachment pixel format %u: this program reads "
                          "back MTLPixelFormatRGBA32Float (%u), RGBA32Uint (%u), "
-                         "RGBA32Sint (%u) or one of the packed 16-bit four (40-43)\n",
+                         "RGBA32Sint (%u), the packed 16-bit four (40-43), or the "
+                         "32-bit byte formats 70, 80 and 81\n",
                  v, MTL_RGBA32_FLOAT, MTL_RGBA32_UINT, MTL_RGBA32_SINT);
          return 2;
       }
@@ -852,6 +859,8 @@ run_draw(const char *path, const char *vfunc, const char *func, const char *colo
        * of asking for one: see probe_fill16.
        */
       bool packed16 = tex_format[i] >= 40 && tex_format[i] <= 43;
+      bool byte32 = tex_format[i] == MTL_RGBA8_UNORM || tex_format[i] == MTL_BGRA8_UNORM ||
+                    tex_format[i] == MTL_BGRA8_UNORM_SRGB;
       if (packed16 && !probe_fill16_given) {
          fprintf(stderr, "air_metal_test: texture pixel format %u is one of Metal's packed "
                          "16-bit formats, whose channels are too narrow for this program's "
@@ -860,7 +869,15 @@ run_draw(const char *path, const char *vfunc, const char *func, const char *colo
                          "per texel\n", tex_format[i]);
          return 2;
       }
-      if (!packed16 && tex_format[i] != MTL_RGBA32_FLOAT &&
+      if (byte32 && !probe_fill32_given) {
+         fprintf(stderr, "air_metal_test: texture pixel format %u is one of the 32-bit "
+                         "byte formats, whose eight-bit channels are too narrow for this "
+                         "program's texel pattern -- 100 does not fit in one byte. "
+                         "--pixel-formats is the mode that fills them, one 32-bit word "
+                         "per texel\n", tex_format[i]);
+         return 2;
+      }
+      if (!packed16 && !byte32 && tex_format[i] != MTL_RGBA32_FLOAT &&
           tex_format[i] != MTL_RGBA32_UINT && tex_format[i] != MTL_RGBA32_SINT) {
          fprintf(stderr, "air_metal_test: texture pixel format %u: this program writes "
                          "known texels in MTLPixelFormatRGBA32Float (%u), RGBA32Uint (%u) "
@@ -911,6 +928,21 @@ run_draw(const char *path, const char *vfunc, const char *func, const char *colo
          printf("air_metal_test: texture %u is %ux%u of pixel format %u, every texel the "
                 "16-bit word 0x%04x\n", i, TEX, TEX, tex_format[i],
                 (unsigned)(probe_fill16 & 0xffff));
+      } else if (byte32) {
+         /* One 32-bit word in every texel, the caller's, for the same reason the
+          * packed 16-bit path fills one: the measurement is about which FIELD of the
+          * texel became which channel, so a coordinate must not be able to change
+          * the answer.
+          */
+         for (unsigned k = 0; k < TEX * TEX * depth; k++)
+            written.i[k] = (int32_t)probe_fill32;
+         if (rwa_texture_write(textures[i], 0, 0, origin, extent, &written, 0, why,
+                               sizeof(why)) != 0) {
+            printf("air_metal_test: rwa_texture_write (texture %u): %s\n", i, why);
+            return 1;
+         }
+         printf("air_metal_test: texture %u is %ux%u of pixel format %u, every texel the "
+                "32-bit word 0x%08x\n", i, TEX, TEX, tex_format[i], probe_fill32);
       } else {
       for (unsigned z = 0; z < depth; z++)
          for (unsigned y = 0; y < TEX; y++)
@@ -1040,6 +1072,15 @@ run_draw(const char *path, const char *vfunc, const char *func, const char *colo
          last_word = pixel.u[0] & 0xffff;
          printf("air_metal_test: ... which as a packed 16-bit word is 0x%04x\n",
                 last_word);
+      }
+      /* The same for the 32-bit byte formats: rwa_texture_read wrote four bytes into
+       * the union above, and those four bytes ARE the texel.
+       */
+      if (k == 0 && (format[read_rt] == MTL_RGBA8_UNORM ||
+                     format[read_rt] == MTL_BGRA8_UNORM ||
+                     format[read_rt] == MTL_BGRA8_UNORM_SRGB)) {
+         last_word = pixel.u[0];
+         printf("air_metal_test: ... which as a 32-bit word is 0x%08x\n", last_word);
       }
    }
 
@@ -5236,23 +5277,41 @@ run_draw_argbuf(const char *setpath, const char *directpath)
 static int
 run_pixel_formats(const char *path, const char *func)
 {
-   struct packed16 {
+   struct pixfmt {
       unsigned mtl;
       const char *name;
       const char *taken;      /* the pipe_format this library chose */
       const char *other;      /* ... and the one the other reading would have chosen */
-      unsigned shift[4];      /* r, g, b, a: where the field starts */
+      unsigned bits;          /* 16 or 32: which probe word fills a texel of this format */
+      unsigned shift[4];      /* r, g, b, a: where the field starts, in the texel's bits */
       unsigned width[4];      /* ... and how wide it is; 0 means the format has none */
    };
-   static const struct packed16 formats[] = {
+   static const struct pixfmt formats[] = {
       { 40, "MTLPixelFormatB5G6R5Unorm", "PIPE_FORMAT_R5G6B5_UNORM",
-        "PIPE_FORMAT_B5G6R5_UNORM", { 0, 5, 11, 0 }, { 5, 6, 5, 0 } },
+        "PIPE_FORMAT_B5G6R5_UNORM", 16, { 0, 5, 11, 0 }, { 5, 6, 5, 0 } },
       { 41, "MTLPixelFormatA1BGR5Unorm", "PIPE_FORMAT_A1R5G5B5_UNORM",
-        "PIPE_FORMAT_A1B5G5R5_UNORM", { 1, 6, 11, 0 }, { 5, 5, 5, 1 } },
+        "PIPE_FORMAT_A1B5G5R5_UNORM", 16, { 1, 6, 11, 0 }, { 5, 5, 5, 1 } },
       { 42, "MTLPixelFormatABGR4Unorm", "PIPE_FORMAT_A4R4G4B4_UNORM",
-        "PIPE_FORMAT_A4B4G4R4_UNORM", { 4, 8, 12, 0 }, { 4, 4, 4, 4 } },
+        "PIPE_FORMAT_A4B4G4R4_UNORM", 16, { 4, 8, 12, 0 }, { 4, 4, 4, 4 } },
       { 43, "MTLPixelFormatBGR5A1Unorm", "PIPE_FORMAT_R5G5B5A1_UNORM",
-        "PIPE_FORMAT_B5G5R5A1_UNORM", { 0, 5, 10, 15 }, { 5, 5, 5, 1 } },
+        "PIPE_FORMAT_B5G5R5A1_UNORM", 16, { 0, 5, 10, 15 }, { 5, 5, 5, 1 } },
+      /* The 32-bit byte formats, which this measurement never reached: the window
+       * server's icon surfaces are format 80, and the 16-bit four above were settled
+       * by a boot, but 70, 80 and 81 have only ever been an inference -- {80} ->
+       * B8G8R8A8 is what the NAME says, and nothing on this machine has checked that
+       * a sampler agrees. Here the two readings are not two namings of one layout
+       * but two ORDERS of the same four bytes: B8G8R8A8 puts red at bit 16 of the
+       * texel and R8G8B8A8 puts it at bit 0, so the probe writes one byte of the
+       * texel at a time and asks which channel answered. On a little-endian host the
+       * first byte of a Gallium format is the least significant, which is byte 0 of
+       * the texel and bits 0-7 of the word written here.
+       */
+      { 70, "MTLPixelFormatRGBA8Unorm", "PIPE_FORMAT_R8G8B8A8_UNORM",
+        "PIPE_FORMAT_B8G8R8A8_UNORM", 32, { 0, 8, 16, 24 }, { 8, 8, 8, 8 } },
+      { 80, "MTLPixelFormatBGRA8Unorm", "PIPE_FORMAT_B8G8R8A8_UNORM",
+        "PIPE_FORMAT_R8G8B8A8_UNORM", 32, { 16, 8, 0, 24 }, { 8, 8, 8, 8 } },
+      { 81, "MTLPixelFormatBGRA8Unorm_sRGB", "PIPE_FORMAT_B8G8R8A8_SRGB",
+        "PIPE_FORMAT_R8G8B8A8_SRGB", 32, { 16, 8, 0, 24 }, { 8, 8, 8, 8 } },
    };
    static const char *const channel[4] = { "red", "green", "blue", "alpha" };
 
@@ -5264,7 +5323,7 @@ run_pixel_formats(const char *path, const char *func)
 
    unsigned cases = 0, exact = 0, wrong = 0, failed_run = 0;
    for (unsigned f = 0; f < COUNT_OF(formats); f++) {
-      const struct packed16 *p = &formats[f];
+      const struct pixfmt *p = &formats[f];
       for (unsigned c = 0; c < 4; c++) {
          if (!p->width[c])
             continue;
@@ -5281,8 +5340,13 @@ run_pixel_formats(const char *path, const char *func)
 
          char texspec[32];
          snprintf(texspec, sizeof(texspec), "%u", p->mtl);
-         probe_fill16 = word;
-         probe_fill16_given = true;
+         if (p->bits == 16) {
+            probe_fill16 = word;
+            probe_fill16_given = true;
+         } else {
+            probe_fill32 = word;
+            probe_fill32_given = true;
+         }
          memset(last_pixel, 0, sizeof(last_pixel));
          printf("air_metal_test: --pixel-formats %s, the %u-bit %s field at bit %u, "
                 "word 0x%04x\n", p->name, p->width[c], channel[c], p->shift[c], word);
@@ -5323,8 +5387,13 @@ run_pixel_formats(const char *path, const char *func)
           * target has nowhere to put it; a format with one carries whatever the probe
           * word set, which for a colour probe is 0 and for the alpha probe is 1.
           */
-         probe_fill16 = word;
-         probe_fill16_given = true;
+         if (p->bits == 16) {
+            probe_fill16 = word;
+            probe_fill16_given = true;
+         } else {
+            probe_fill32 = word;
+            probe_fill32_given = true;
+         }
          last_word = ~0u;
          rc = run_draw(path, NULL, func, texspec, NULL, texspec);
          cases++;
@@ -5345,8 +5414,9 @@ run_pixel_formats(const char *path, const char *func)
       }
    }
    probe_fill16_given = false;
+   probe_fill32_given = false;
 
-   printf("\npixfmt: %u probes over %u packed 16-bit formats: %u put the field in the "
+   printf("\npixfmt: %u probes over %u pixel formats: %u put the field in the "
           "channel the reading says, %u did not, %u could not be drawn\n", cases,
           (unsigned)COUNT_OF(formats), exact, wrong, failed_run);
    printf("pixfmt: every texel held the same word, so no coordinate, filter or address "
@@ -5433,7 +5503,7 @@ enum {
    BO_ADD = 0, BO_SUB = 1, BO_RSUB = 2, BO_MIN = 3, BO_MAX = 4, BO_PAST_END = 5,
    CWM_NONE = 0x0, CWM_A = 0x1, CWM_B = 0x2, CWM_G = 0x4, CWM_R = 0x8,
    CWM_GB = 0x6, CWM_RA = 0x9, CWM_GBA = 0x7, CWM_RGB = 0xe, CWM_ALL = 0xf,
-   MTL_BGRA8_UNORM = 80,
+   /* MTL_BGRA8_UNORM (80) is defined with the other pixel formats near the top. */
 };
 
 static float
