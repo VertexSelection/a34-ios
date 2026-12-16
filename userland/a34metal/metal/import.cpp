@@ -71,6 +71,70 @@ tell_kind(IOSurfaceRef s, unsigned plane, const struct rwa_texture_shape &shape,
 	}
 }
 
+/*
+ * (a34icons) The byte order a 'BGRA' surface arrived in, said once per surface, so the next boot names the
+ * icon surfaces and their order instead of leaving the road to inference. The opaque texel whose byte 0 and
+ * byte 2 are most apart is where a pixel's two ends show: a surface the CPU filled (the icon road decodes
+ * into kCVPixelFormatType_32BGRA) keeps blue in byte 0, one this GPU drew keeps red there, which is the end
+ * its sampler reads red from. A surface with no CPU base address is one the kernel holds for the GPU, and
+ * says so. This is the measurement the exchange in rwm_surface_import rests on.
+ */
+void
+say_bgra(IOSurfaceRef s, unsigned usage, unsigned format)
+{
+	static uint32_t seen[64];
+	static unsigned n;
+	const uint32_t id = IOSurfaceGetID(s);
+
+	for (unsigned i = 0; i < n; i++) {
+		if (seen[i] == id) {
+			return;
+		}
+	}
+	if (n == sizeof(seen) / sizeof(seen[0])) {
+		return;
+	}
+	seen[n++] = id;
+
+	const size_t width = IOSurfaceGetWidthOfPlane(s, 0), height = IOSurfaceGetHeightOfPlane(s, 0);
+	const size_t row = IOSurfaceGetBytesPerRowOfPlane(s, 0);
+	const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(s, 0);
+	int best = -1;
+	size_t bx = 0, by = 0;
+
+	if (base != nullptr) {
+		for (size_t y = 0; y < height; y++) {
+			for (size_t x = 0; x < width; x++) {
+				const uint8_t *t = base + y * row + x * 4;
+
+				if (t[3] == 0) {
+					continue;
+				}
+				int d = (int) t[0] - (int) t[2];
+
+				if (d < 0) {
+					d = -d;
+				}
+				if (best < 0 || d > best) {
+					best = d;
+					bx = x;
+					by = y;
+				}
+			}
+		}
+	}
+	if (base != nullptr && best >= 0) {
+		const uint8_t *t = base + by * row + bx * 4;
+
+		rwm_print("a34bgra: surface %u %zux%zu usage %#x format %u, texel (%zu,%zu) ends most apart "
+			  "%02x %02x %02x %02x, byte0 %s byte2\n", id, width, height, usage, format, bx, by, t[0], t[1],
+			  t[2], t[3], t[0] > t[2] ? ">" : t[0] < t[2] ? "<" : "=");
+	} else {
+		rwm_print("a34bgra: surface %u %zux%zu usage %#x format %u, %s\n", id, width, height, usage, format,
+			  base == nullptr ? "no CPU base address" : "no opaque texel");
+	}
+}
+
 } // namespace
 
 /*
@@ -130,7 +194,33 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
 		rwm_print("a drawable's texture needs the compiler library\n");
 		return nullptr;
 	}
-	texture = in_place(context, device, s, plane, &shape, road, why, why_size);
+	/*
+	 * (a34icons) A 'BGRA' surface that is read and never drawn into -- asks for neither
+	 * MTLTextureUsageRenderTarget (0x4) nor ShaderWrite (0x2) -- and that the CPU can address is one the CPU
+	 * filled: the icon road decodes into kCVPixelFormatType_32BGRA, which keeps blue in byte 0, while this GPU
+	 * draws B8G8R8A8 into an R8G8B8A8 internal format and samples red out of byte 0 (pan_format.c's blendable
+	 * table; a clear of red leaves 0xFF in byte 0). Laid in place it is sampled with the two ends exchanged and
+	 * the App Store icon comes out yellow. The surfaces this GPU draws into ask for RenderTarget, and the ones
+	 * it holds in its own memory have no address the CPU can reach, so both stay on the in-place road; the
+	 * copy-in road reads a surface's CPU address, which is why that address being there is part of the test.
+	 * This one is refused in place here and takes the copy-in road below, which exchanges the ends before the
+	 * sampler reads them. The measurement says what each surface's bytes were.
+	 */
+	if (plane == 0 && IOSurfaceGetPixelFormat(s) == 0x42475241) {
+		say_bgra(s, shape.usage, shape.pixel_format);
+	}
+	const bool cpu_filled_bgra = plane == 0 && !(shape.usage & 0x6) &&
+	    (shape.pixel_format == 80 || shape.pixel_format == 81) && IOSurfaceGetPixelFormat(s) == 0x42475241 &&
+	    IOSurfaceGetBaseAddressOfPlane(s, 0) != nullptr;
+
+	if (cpu_filled_bgra) {
+		snprintf(why, why_size,
+			 "a 'BGRA' surface read and never drawn into: refused in place so it takes the copy-in road, "
+			 "which exchanges its ends before the sampler reads them (a34icons)");
+		texture = nullptr;
+	} else {
+		texture = in_place(context, device, s, plane, &shape, road, why, why_size);
+	}
 	tell_kind(s, plane, shape, texture != nullptr, why);
 	/* (metal-fx) rwm_scene: every surface of 600 pixels or wider a texture is made over, the first 80: its number,
 	 * size, format and usage, and whether it is laid in place (else the reason, and the roads below) */
