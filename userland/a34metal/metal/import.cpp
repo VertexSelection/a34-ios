@@ -183,7 +183,8 @@ rwm_surface_format(unsigned format)
 
 extern "C" struct rwm_texture *
 rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, const struct rwa_texture_shape *asked,
-		   rwm_in_place_fn in_place, void *context, struct rwm_import *road, char *why, size_t why_size)
+		   rwm_in_place_fn in_place, void *context, struct rwm_import *road, char *why, size_t why_size,
+		   bool framebuffer_only)
 {
 	const struct rwm_air *air = rwm_air();
 	struct rwa_texture_shape shape = *asked;
@@ -195,28 +196,43 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
 		return nullptr;
 	}
 	/*
-	 * (a34icons) A 'BGRA' surface that is read and never drawn into -- asks for neither
-	 * MTLTextureUsageRenderTarget (0x4) nor ShaderWrite (0x2) -- and that the CPU can address is one the CPU
-	 * filled: the icon road decodes into kCVPixelFormatType_32BGRA, which keeps blue in byte 0, while this GPU
-	 * draws B8G8R8A8 into an R8G8B8A8 internal format and samples red out of byte 0 (pan_format.c's blendable
-	 * table; a clear of red leaves 0xFF in byte 0). Laid in place it is sampled with the two ends exchanged and
-	 * the App Store icon comes out yellow. The surfaces this GPU draws into ask for RenderTarget, and the ones
-	 * it holds in its own memory have no address the CPU can reach, so both stay on the in-place road; the
-	 * copy-in road reads a surface's CPU address, which is why that address being there is part of the test.
-	 * This one is refused in place here and takes the copy-in road below, which exchanges the ends before the
-	 * sampler reads them. The measurement says what each surface's bytes were.
+	 * (a34icons) A 'BGRA' surface the CPU can address is one the CPU filled: the icon road decodes into
+	 * kCVPixelFormatType_32BGRA, which keeps blue in byte 0, while this GPU draws B8G8R8A8 into an R8G8B8A8
+	 * internal format and samples red out of byte 0 (pan_format.c's blendable table; a clear of red leaves
+	 * 0xFF in byte 0). Laid in place it is sampled with the two ends exchanged and the App Store icon comes
+	 * out orange. The copy-in road reads a surface's CPU address and exchanges the ends before the sampler
+	 * reads them, so such a surface is refused in place and takes it.
+	 *
+	 * What the measurement says those surfaces are (a34bgra, a34road): the home screen and every app's
+	 * interface are full-screen 'BGRA' surfaces SpringBoard fills and backboardd samples -- and backboardd
+	 * imports them asking for RenderTarget as well (usage 0x5), which is why a test on the usage alone let
+	 * the icons stay exchanged while the copy-in below fired only for SpringBoard's own read of them. What
+	 * really is drawn into and scanned out is the display's scan-out pool: a drawable CoreAnimation made for
+	 * the OVL (framebufferOnly), which the GPU draws into every frame and must stay in place, or the
+	 * compositor's draws never reach the display. So the exchange rests on framebufferOnly, not on the
+	 * usage: a surface that is not a drawable takes the copy-in road whatever its usage reads.
 	 */
 	if (plane == 0 && IOSurfaceGetPixelFormat(s) == 0x42475241) {
 		say_bgra(s, shape.usage, shape.pixel_format);
 	}
-	const bool cpu_filled_bgra = plane == 0 && !(shape.usage & 0x6) &&
-	    (shape.pixel_format == 80 || shape.pixel_format == 81) && IOSurfaceGetPixelFormat(s) == 0x42475241 &&
-	    IOSurfaceGetBaseAddressOfPlane(s, 0) != nullptr;
+	const bool bgra_surface = (shape.pixel_format == 80 || shape.pixel_format == 81) &&
+	    IOSurfaceGetPixelFormat(s) == 0x42475241;
+	const bool exchange_bgra = plane == 0 && bgra_surface && IOSurfaceGetBaseAddressOfPlane(s, 0) != nullptr &&
+	    (!(shape.usage & 0x6) || (!framebuffer_only && (shape.usage & 0x4)));
 
-	if (cpu_filled_bgra) {
+	if (bgra_surface && plane == 0) {
+		static unsigned road_said;
+
+		if (road_said < 40) {
+			road_said++;
+			rwm_print("a34road: surface %u usage %#x fbOnly %d: %s\n", IOSurfaceGetID(s), shape.usage,
+				  framebuffer_only, exchange_bgra ? "exchanged, copy-in road" : "in place");
+		}
+	}
+	if (exchange_bgra) {
 		snprintf(why, why_size,
-			 "a 'BGRA' surface read and never drawn into: refused in place so it takes the copy-in road, "
-			 "which exchanges its ends before the sampler reads them (a34icons)");
+			 "a 'BGRA' surface the CPU filled and not a drawable: refused in place so it takes the "
+			 "copy-in road, which exchanges its ends before the sampler reads them (a34icons)");
 		texture = nullptr;
 	} else {
 		texture = in_place(context, device, s, plane, &shape, road, why, why_size);
@@ -277,8 +293,10 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
 		snprintf(line, sizeof(line), "!rwm ycbcr: no RGBA8 texture: %s", why2);
 		say(line);
 	}
-	/* read and never drawn into (MTLTextureUsageRenderTarget, 0x4, not asked for): copied in */
-	if (texture == nullptr && plane == 0 && !(shape.usage & 0x4) && IOSurfaceGetPlaneCount(s) <= 1 &&
+	/* read and never drawn into (no MTLTextureUsageRenderTarget, 0x4), or a CPU-filled 'BGRA' surface
+	 * exchanged on this road (a34icons): copied in */
+	if (texture == nullptr && plane == 0 && (exchange_bgra || !(shape.usage & 0x4)) &&
+	    IOSurfaceGetPlaneCount(s) <= 1 &&
 	    (shape.pixel_format == 80 || shape.pixel_format == 81 || shape.pixel_format == 70 ||
 	     shape.pixel_format == 30 || shape.pixel_format == 10) && air->texture_create != nullptr &&
 	    air->texture_write != nullptr) {

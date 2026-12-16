@@ -260,7 +260,14 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
 	if (always < 0) {
 		always = rwm_boot_arg("rwm_copyin=always");
 	}
-	if (!always && seed != 0 && seed == texture->source_seed) {
+	/* (a34icons) A 'BGRA' surface is one the CPU filled -- IconServices and CoreGraphics decode an icon
+	 * into it -- and a CPU fill is written without a lock and does not move the seed, so the check below
+	 * would copy it once, at import before the fill, and never again: the icons that stay empty or old.
+	 * Such a surface is copied every time, which is what rwm_copyin=always does for every surface; here it
+	 * is for the only surfaces whose seed stands still. */
+	const bool cpu_bgra = IOSurfaceGetPixelFormat(texture->source) == 0x42475241 /* 'BGRA' */;
+
+	if (!always && !cpu_bgra && seed != 0 && seed == texture->source_seed) {
 		return 0;               /* (a surface whose seed never moves is copied every time) */
 	}
 
@@ -346,9 +353,10 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
 		 * is the one thing whose byte 0 is blue: the App Store icon comes out yellow. Exchanging the two
 		 * bytes here puts it into the order the sampler reads in.
 		 *
-		 * Nothing the GPU has drawn can reach this road and be exchanged twice: import.cpp copies in only
-		 * what is read and never drawn into (no MTLTextureUsageRenderTarget); a surface the GPU draws
-		 * into takes the copy-back road instead.
+		 * Nothing the GPU has drawn and the display scans out can reach this road: import.cpp copies in
+		 * what is read and never drawn into -- no MTLTextureUsageRenderTarget, or a RenderTarget that is
+		 * no drawable (framebufferOnly false, so the CPU filled it); what the GPU draws into and the OVL
+		 * scans out stays in place or takes the copy-back road.
 		 */
 		if (texel == 4 && IOSurfaceGetPixelFormat(texture->source) == 0x42475241 /* 'BGRA' */) {
 			/* the measurement this rests on, said before it is applied: of the first few such surfaces,
@@ -392,15 +400,20 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
 			if (packed == nullptr) {
 				return 0;    /* out of memory: copy nothing this time, as the YCbCr road does */
 			}
+			/* (a34icons) exchanged a texel at a time as one 32-bit word -- byte 0 and byte 2 traded,
+			 * green and alpha in place -- which vectorises; the byte-at-a-time form could not, and this
+			 * runs before every command buffer now. An IOSurface row is a multiple of four, so aligned. */
 			for (unsigned y = 0; y < height; y++) {
-				const uint8_t *src = first.base + (size_t)y * first.row;
-				uint8_t *dst = packed.get() + (size_t)y * width * 4;
+				const uint32_t *src = (const uint32_t *)(first.base + (size_t)y * first.row);
+				uint32_t *dst = (uint32_t *)(packed.get() + (size_t)y * width * 4);
 
 				for (unsigned x = 0; x < width; x++) {
-					dst[4 * x + 0] = src[4 * x + 2];   /* red, out of byte 2 */
-					dst[4 * x + 1] = src[4 * x + 1];   /* green stays */
-					dst[4 * x + 2] = src[4 * x + 0];   /* blue, out of byte 0 */
-					dst[4 * x + 3] = src[4 * x + 3];   /* alpha stays */
+					const uint32_t px = src[x];
+
+					dst[x] = (px & 0xFF000000u)          /* alpha, in place */
+						| (px & 0x0000FF00u)          /* green, in place */
+						| ((px & 0x000000FFu) << 16)     /* blue, out of byte 0, into byte 2 */
+						| ((px & 0x00FF0000u) >> 16);    /* red, out of byte 2, into byte 0 */
 				}
 			}
 			texels = packed.get();
