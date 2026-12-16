@@ -2512,6 +2512,36 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
+/*
+ * <4 x 16> <-> <2 x 32>: the same 64 bits re-grouped, little-endian, so the
+ * first 32-bit word holds elements 0 and 1 and the second holds 2 and 3. Each
+ * word is therefore exactly one pack_32_2x16 over an adjacent pair (nir_channel
+ * picks the pair, nir_vec gathers it), and the inverse is one unpack per word.
+ * This is the third shape the refusal in translate_cast was written to name:
+ * absent from Resident Evil 4's 111 657 bitcasts and from the 456-module system
+ * corpus, but SpringBoard's image path produces it -- a half4 re-packed into two
+ * floats -- and the pipeline that asked for it was refused whole until now.
+ */
+static nir_def *
+air_repack_4x16_2x32(nir_builder *b, nir_def *x)
+{
+   nir_def *lo[2] = { nir_channel(b, x, 0), nir_channel(b, x, 1) };
+   nir_def *hi[2] = { nir_channel(b, x, 2), nir_channel(b, x, 3) };
+   nir_def *out[2] = { nir_pack_32_2x16(b, nir_vec(b, lo, 2)),
+                       nir_pack_32_2x16(b, nir_vec(b, hi, 2)) };
+   return nir_vec(b, out, 2);
+}
+
+static nir_def *
+air_repack_2x32_4x16(nir_builder *b, nir_def *x)
+{
+   nir_def *u0 = nir_unpack_32_2x16(b, nir_channel(b, x, 0));
+   nir_def *u1 = nir_unpack_32_2x16(b, nir_channel(b, x, 1));
+   nir_def *out[4] = { nir_channel(b, u0, 0), nir_channel(b, u0, 1),
+                       nir_channel(b, u1, 0), nir_channel(b, u1, 1) };
+   return nir_vec(b, out, 4);
+}
+
 static bool
 translate_cast(struct air_ctx *c, const struct air_inst *in)
 {
@@ -2577,7 +2607,9 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
     * There is no third shape to be found behind these, so the pair below is
     * not a sample of a family: it is the family. Anything else keeps a refusal
     * -- and one that names the two shapes, so that a third, if some other
-    * library has one, arrives as an arithmetic fact instead of a mystery.
+    * library has one, arrives as an arithmetic fact instead of a mystery. It has --
+ * <4 x 16> <-> <2 x 32>, a half4 re-packed into two floats by SpringBoard's
+ * image path, which air_repack_4x16_2x32 and its inverse now handle.
     *
     * The half/half-pair of an `i32` is how an HLSL `min16float2` reaches here
     * through SPIRV-Cross: the pair travels through the shader packed in one
@@ -2614,6 +2646,10 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
          res = nir_unpack_32_2x16(&c->b, x);
       else if (sn == 2 && sb == 16 && dn == 1 && db == 32)
          res = nir_pack_32_2x16(&c->b, x);
+      else if (sn == 4 && sb == 16 && dn == 2 && db == 32)
+         res = air_repack_4x16_2x32(&c->b, x);
+      else if (sn == 2 && sb == 32 && dn == 4 && db == 16)
+         res = air_repack_2x32_4x16(&c->b, x);
       else
          return air_error(c, "instruction: a bitcast from %u x %u bits to %u x %u bits, "
                              "which is a repacking this frontend does not do",
