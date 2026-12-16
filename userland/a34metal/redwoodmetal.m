@@ -2348,7 +2348,7 @@ rw_trace_install(Class cls)
 		.usage = (unsigned)[d usage],
 	};
 	struct rwm_texture *core = rwm_surface_import(_mesa, (IOSurfaceRef)s, (unsigned)p, &shape, rw_in_place, NULL,
-						      &road, why, sizeof(why));
+						      &road, why, sizeof(why), [d framebufferOnly]);
 
 	if (core == NULL) {
 		return nil;
