@@ -333,6 +333,79 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
 				 texture->shape.pixel_format);
 			return -1;
 		}
+
+		/*
+		 * (a34icons) A 'BGRA' surface that arrives on this road is one the CPU filled: IconServices and
+		 * CoreGraphics decode an icon into kCVPixelFormatType_32BGRA, which keeps blue in byte 0 and red
+		 * in byte 2. This GPU samples it with the two ends exchanged, and the exchange is not in the
+		 * surface -- it is that this GPU keeps red in byte 0 everywhere else. Its render path draws
+		 * B8G8R8A8 into an R8G8B8A8 internal format (the blendable table in pan_format.c), so clearing
+		 * B8G8R8A8 with red leaves 0xFF in byte 0, and its sampler reads red out of byte 0 too; every
+		 * other surface in the window server is consistent with that, which is why the rest of the screen
+		 * is correct and why green survives in the icons as well. A true BGRA surface copied in unchanged
+		 * is the one thing whose byte 0 is blue: the App Store icon comes out yellow. Exchanging the two
+		 * bytes here puts it into the order the sampler reads in.
+		 *
+		 * Nothing the GPU has drawn can reach this road and be exchanged twice: import.cpp copies in only
+		 * what is read and never drawn into (no MTLTextureUsageRenderTarget); a surface the GPU draws
+		 * into takes the copy-back road instead.
+		 */
+		if (texel == 4 && IOSurfaceGetPixelFormat(texture->source) == 0x42475241 /* 'BGRA' */) {
+			/* the measurement this rests on, said before it is applied: of the first few such surfaces,
+			 * the opaque texel whose byte 0 and byte 2 are most apart -- on a true BGRA surface byte 0 is
+			 * blue and byte 2 red, so this is where the two ends of a pixel show */
+			static unsigned seen;
+
+			if (seen < 6) {
+				seen++;
+				int best = -1;
+				size_t bx = 0, by = 0;
+
+				for (size_t y = 0; y < height; y++) {
+					for (unsigned x = 0; x < width; x++) {
+						const uint8_t *t = first.base + y * first.row + (size_t)x * 4;
+
+						if (t[3] == 0) {
+							continue;
+						}
+						int d = (int) t[0] - (int) t[2];
+
+						if (d < 0) {
+							d = -d;
+						}
+						if (best < 0 || d > best) {
+							best = d;
+							bx = x;
+							by = y;
+						}
+					}
+				}
+				if (best >= 0) {
+					const uint8_t *t = first.base + by * first.row + bx * 4;
+
+					rwm_print("a34icons: 'BGRA' surface %u, texel (%zu,%zu) whose ends are most apart is "
+						  "%02x %02x %02x %02x as the CPU left it\n",
+						  IOSurfaceGetID(texture->source), bx, by, t[0], t[1], t[2], t[3]);
+				}
+			}
+			packed.reset((uint8_t *)malloc((size_t)width * height * 4));
+			if (packed == nullptr) {
+				return 0;    /* out of memory: copy nothing this time, as the YCbCr road does */
+			}
+			for (unsigned y = 0; y < height; y++) {
+				const uint8_t *src = first.base + (size_t)y * first.row;
+				uint8_t *dst = packed.get() + (size_t)y * width * 4;
+
+				for (unsigned x = 0; x < width; x++) {
+					dst[4 * x + 0] = src[4 * x + 2];   /* red, out of byte 2 */
+					dst[4 * x + 1] = src[4 * x + 1];   /* green stays */
+					dst[4 * x + 2] = src[4 * x + 0];   /* blue, out of byte 0 */
+					dst[4 * x + 3] = src[4 * x + 3];   /* alpha stays */
+				}
+			}
+			texels = packed.get();
+			row = (size_t)width * 4;
+		}
 	}
 	*bytes = row * height;
 	if (air->texture_write(texture->texture, 0, 0, origin, size, texels, row, why, why_size) != 0) {
