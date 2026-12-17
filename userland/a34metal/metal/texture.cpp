@@ -271,9 +271,9 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
 		return 0;               /* (a surface whose seed never moves is copied every time) */
 	}
 
-	/* (a34icons) a 'BGRA' surface is written back into itself below, so it takes the writable lock --
-	 * options 0, as the CPU fill in surftest.c takes; every other surface this copy reads is only read */
-	surface_lock lock(texture->source, cpu_bgra ? 0 : kIOSurfaceLockReadOnly);
+	/* (a34icons) Nothing is written back into a surface any more -- a 'BGRA' one used to be exchanged in
+	 * place here -- so every surface this copy reads takes the read-only lock */
+	surface_lock lock(texture->source, kIOSurfaceLockReadOnly);
 
 	if (!lock.held()) {
 		return 0;
@@ -345,27 +345,21 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
 
 		/*
 		 * (a34icons) A 'BGRA' surface that arrives on this road is one the CPU filled: IconServices and
-		 * CoreGraphics decode an icon into kCVPixelFormatType_32BGRA, which keeps blue in byte 0 and red
-		 * in byte 2. This GPU samples it with the two ends exchanged, and the exchange is not in the
-		 * surface -- it is that this GPU keeps red in byte 0 everywhere else. Its render path draws
-		 * B8G8R8A8 into an R8G8B8A8 internal format (the blendable table in pan_format.c), so clearing
-		 * B8G8R8A8 with red leaves 0xFF in byte 0, and its sampler reads red out of byte 0 too; every
-		 * other surface in the window server is consistent with that, which is why the rest of the screen
-		 * is correct and why green survives in the icons as well. A true BGRA surface copied in unchanged
-		 * is the one thing whose byte 0 is blue: the App Store icon comes out yellow. Exchanging the two
-		 * bytes here puts it into the order the sampler reads in.
-		 *
-		 * But exchanging only this texture fixes only this process's sampler: what is on screen is sampled
-		 * in place by the window server, from the shared surface itself. So the exchanged order is written
-		 * back into the surface as well -- once per surface, below -- and the window server's next in-place
-		 * sample reads corrected bytes. Nothing the GPU has drawn and the display scans out can reach this
-		 * road: import.cpp copies in what is read and never drawn into (no MTLTextureUsageRenderTarget);
-		 * what the GPU draws into and the OVL scans out stays in place or takes the copy-back road.
+		 * CoreGraphics decode an icon into kCVPixelFormatType_32BGRA, blue in byte 0, red in byte 2. It
+		 * used to be exchanged here -- ends traded and written back into the surface itself -- against a
+		 * sampler then believed to read red out of byte 0. The sampler reads it from byte 2 instead: an AIR
+		 * view of a B8G8R8A8 texture is made R8G8B8A8 with a {Z,Y,X,W} swizzle (air_metal.c), which is also
+		 * what this GPU's own BGRA component order does for a linear texture -- a34gl-surftest samples a
+		 * CPU-filled 'BGRA' surface through EGL and reads its red back correct, and the render path that
+		 * draws into a B8G8R8A8 target puts its red in byte 2 as well. The exchange therefore left these
+		 * surfaces double-exchanged: read from byte 2 they showed blue where red belongs -- the App Store
+		 * icon orange while the green icons looked right, green being the one channel an exchange does not
+		 * move. What arrives is copied through as it lies; the measurement below says what each holds.
 		 */
 		if (texel == 4 && IOSurfaceGetPixelFormat(texture->source) == 0x42475241 /* 'BGRA' */) {
-			/* the measurement this rests on, said before it is applied: of the first few such surfaces,
-			 * the opaque texel whose byte 0 and byte 2 are most apart -- on a true BGRA surface byte 0 is
-			 * blue and byte 2 red, so this is where the two ends of a pixel show */
+			/* the measurement: of the first few such surfaces, the opaque texel whose byte 0 and byte 2
+			 * are most apart -- on a true BGRA surface byte 0 is blue and byte 2 red, so this is where the
+			 * two ends of a pixel show */
 			static unsigned seen;
 
 			if (seen < 6) {
@@ -399,59 +393,6 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
 						  "%02x %02x %02x %02x as the CPU left it\n",
 						  IOSurfaceGetID(texture->source), bx, by, t[0], t[1], t[2], t[3]);
 				}
-			}
-			/* (a34icons) Has this surface already been exchanged in the surface itself? What is on screen is
-			 * sampled in place by the window server, from the shared memory, so an exchange that only lands in this
-			 * texture never reaches it: the exchanged order is written back into the surface too -- once per surface,
-			 * tracked by id, because writing it back on every copy would toggle the shared memory under the sampler.
-			 * An already-exchanged surface is copied through as it lies, texels and row staying on the surface. */
-			static uint32_t exchanged[128];
-			static unsigned n_exchanged;
-			const uint32_t sid = IOSurfaceGetID(texture->source);
-			bool done = false;
-
-			for (unsigned i = 0; i < n_exchanged; i++) {
-				if (exchanged[i] == sid) {
-					done = true;
-					break;
-				}
-			}
-			if (!done) {
-				packed.reset((uint8_t *)malloc((size_t)width * height * 4));
-				if (packed == nullptr) {
-					return 0;    /* out of memory: copy nothing this time, as the YCbCr road does */
-				}
-				/* (a34icons) exchanged a texel at a time as one 32-bit word -- byte 0 and byte 2 traded,
-				 * green and alpha in place -- which vectorises; the byte-at-a-time form could not, and this
-				 * runs before every command buffer now. An IOSurface row is a multiple of four, so aligned. */
-				for (unsigned y = 0; y < height; y++) {
-					const uint32_t *src = (const uint32_t *)(first.base + (size_t)y * first.row);
-					uint32_t *dst = (uint32_t *)(packed.get() + (size_t)y * width * 4);
-
-					for (unsigned x = 0; x < width; x++) {
-						const uint32_t px = src[x];
-
-						dst[x] = (px & 0xFF000000u)          /* alpha, in place */
-							| (px & 0x0000FF00u)          /* green, in place */
-							| ((px & 0x000000FFu) << 16)     /* blue, out of byte 0, into byte 2 */
-							| ((px & 0x00FF0000u) >> 16);    /* red, out of byte 2, into byte 0 */
-					}
-				}
-				/* the exchanged order, written back into the surface under its read-write lock; unlocking flushes
-				 * it, so the window server's in-place sample reads corrected bytes from here on */
-				uint8_t *plane0 = const_cast<uint8_t *>(first.base);
-
-				for (unsigned y = 0; y < height; y++) {
-					memcpy(plane0 + (size_t)y * first.row, packed.get() + (size_t)y * width * 4,
-					       (size_t)width * 4);
-				}
-				if (n_exchanged < sizeof(exchanged) / sizeof(exchanged[0])) {
-					exchanged[n_exchanged++] = sid;
-				}
-				rwm_print("a34icons: surface %u (%ux%u) exchanged in the surface itself; the window server "
-					"samples it in place\n", sid, width, height);
-				texels = packed.get();
-				row = (size_t)width * 4;
 			}
 		}
 	}

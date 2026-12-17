@@ -72,12 +72,13 @@ tell_kind(IOSurfaceRef s, unsigned plane, const struct rwa_texture_shape &shape,
 }
 
 /*
- * (a34icons) The byte order a 'BGRA' surface arrived in, said once per surface, so the next boot names the
- * icon surfaces and their order instead of leaving the road to inference. The opaque texel whose byte 0 and
- * byte 2 are most apart is where a pixel's two ends show: a surface the CPU filled (the icon road decodes
- * into kCVPixelFormatType_32BGRA) keeps blue in byte 0, one this GPU drew keeps red there, which is the end
- * its sampler reads red from. A surface with no CPU base address is one the kernel holds for the GPU, and
- * says so. This is the measurement the exchange in rwm_surface_import rests on.
+ * (a34icons) The byte order a 'BGRA' surface holds, said once per surface, so the next boot names the icon
+ * surfaces and their order instead of leaving the road to inference. The opaque texel whose byte 0 and byte 2
+ * are most apart is where a pixel's two ends show: a surface the CPU filled (the icon road decodes into
+ * kCVPixelFormatType_32BGRA) keeps blue in byte 0 and red in byte 2, and so does one this GPU drew into a
+ * B8G8R8A8 target -- its render path writes the fragment's red to byte 2 as well (surftest.c checks both).
+ * The sampler reads red from byte 2 for either. A surface with no CPU base address is one the kernel holds
+ * for the GPU, and says so. Nothing is exchanged any more; this only says what each surface holds.
  */
 void
 say_bgra(IOSurfaceRef s, unsigned usage, unsigned format)
@@ -196,47 +197,34 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
 		return nullptr;
 	}
 	/*
-	 * (a34icons) A 'BGRA' surface the CPU can address is one the CPU filled: the icon road decodes into
-	 * kCVPixelFormatType_32BGRA, which keeps blue in byte 0, while this GPU draws B8G8R8A8 into an R8G8B8A8
-	 * internal format and samples red out of byte 0 (pan_format.c's blendable table; a clear of red leaves
-	 * 0xFF in byte 0). Laid in place it is sampled with the two ends exchanged and the App Store icon comes
-	 * out orange. The copy-in road reads a surface's CPU address and exchanges the ends before the sampler
-	 * reads them, so such a surface is refused in place and takes it.
-	 *
-	 * What the measurement says those surfaces are (a34bgra, a34road): full-screen snapshots SpringBoard fills
-	 * and the window server samples in place -- so the copy-in writes the exchanged order back into the surface
-	 * itself, not only into this process's texture, or what is on screen never changes. What must not take that
-	 * road is what the GPU draws into and the OVL scans out: the display's scan-out pool, and the full-screen
-	 * surfaces backboardd samples mid-transition (framebufferOnly false, RenderTarget set). Copying an 11 MB
-	 * screen-sized surface in for each of those samples is what made an app open stutter, so anything carrying
-	 * MTLTextureUsageRenderTarget stays in place whatever framebufferOnly says; only a surface read and never
-	 * drawn into (usage 0x6 clear) is exchanged.
+	 * (a34icons) A 'BGRA' surface is one the CPU filled: the icon road decodes into kCVPixelFormatType_32BGRA,
+	 * blue in byte 0, red in byte 2. This GPU samples such a surface with its red read from byte 2 -- an AIR
+	 * sampler view of a B8G8R8A8 texture is made R8G8B8A8 with a {Z,Y,X,W} swizzle (air_metal.c), which is
+	 * also what the hardware's BGRA component order does for a linear texture: a34gl-surftest samples a
+	 * CPU-filled 'BGRA' surface through EGL and reads its red back correct, and a B8G8R8A8 target this GPU
+	 * draws into keeps its red in byte 2 as well. So the surface is left exactly as the CPU filled it and
+	 * sampled with the ends read the way they lie. It used to be exchanged once, in the surface itself
+	 * (fix 4), against a sampler then believed to read byte 0; under the swizzle that double-exchanged every
+	 * such surface and the App Store icon came out orange while the green icons looked right -- green being
+	 * the one channel an exchange does not move. The measurements of what arrived (a34bgra, a34road) stay.
 	 */
 	if (plane == 0 && IOSurfaceGetPixelFormat(s) == 0x42475241) {
 		say_bgra(s, shape.usage, shape.pixel_format);
 	}
 	const bool bgra_surface = (shape.pixel_format == 80 || shape.pixel_format == 81) &&
 	    IOSurfaceGetPixelFormat(s) == 0x42475241;
-	const bool exchange_bgra = plane == 0 && bgra_surface && IOSurfaceGetBaseAddressOfPlane(s, 0) != nullptr &&
-	    !(shape.usage & 0x6);
 
+	texture = in_place(context, device, s, plane, &shape, road, why, why_size);
 	if (bgra_surface && plane == 0) {
 		static unsigned road_said;
 
 		if (road_said < 40) {
 			road_said++;
 			rwm_print("a34road: surface %u usage %#x fbOnly %d: %s\n", IOSurfaceGetID(s), shape.usage,
-				  framebuffer_only, exchange_bgra ? "exchanged, copy-in road" : "in place");
+				  framebuffer_only, texture != nullptr
+					  ? "in place"
+					  : (shape.usage & 0x4) ? "not in place, no road" : "not in place, copy-in road");
 		}
-	}
-	if (exchange_bgra) {
-		snprintf(why, why_size,
-			 "a 'BGRA' surface the CPU filled and reads but never draws into: refused in place so it "
-			 "takes the copy-in road, which exchanges its ends and writes them back into the surface for "
-			 "the window server's in-place sample (a34icons)");
-		texture = nullptr;
-	} else {
-		texture = in_place(context, device, s, plane, &shape, road, why, why_size);
 	}
 	tell_kind(s, plane, shape, texture != nullptr, why);
 	/* (metal-fx) rwm_scene: every surface of 600 pixels or wider a texture is made over, the first 80: its number,
@@ -294,9 +282,9 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
 		snprintf(line, sizeof(line), "!rwm ycbcr: no RGBA8 texture: %s", why2);
 		say(line);
 	}
-	/* read and never drawn into (no MTLTextureUsageRenderTarget, 0x4), or a CPU-filled 'BGRA' surface
-	 * exchanged on this road (a34icons): copied in */
-	if (texture == nullptr && plane == 0 && (exchange_bgra || !(shape.usage & 0x4)) &&
+	/* read and never drawn into (no MTLTextureUsageRenderTarget, 0x4): copied in. A 'BGRA' surface is
+	 * copied through as it lies -- the sampler reads its ends where they are (a34icons) */
+	if (texture == nullptr && plane == 0 && !(shape.usage & 0x4) &&
 	    IOSurfaceGetPlaneCount(s) <= 1 &&
 	    (shape.pixel_format == 80 || shape.pixel_format == 81 || shape.pixel_format == 70 ||
 	     shape.pixel_format == 30 || shape.pixel_format == 10) && air->texture_create != nullptr &&

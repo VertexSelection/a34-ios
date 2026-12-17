@@ -5153,16 +5153,16 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
             enum pipe_format fmt = texture_format(t);
             struct pipe_sampler_view tmpl = { 0 };
             u_sampler_view_default_template(&tmpl, t->res, fmt);
-            /* A34 (a34icons): a 'BGRA' surface samples with its red and blue exchanged -- the home
-             * screen's icons come out orange. This GPU is a Mali-G68, GPU_ID 0x92041010 ("arch 9.2
-             * product 4"), so Valhall, PAN_ARCH 9, and Panfrost undoes BGRA on Bifrost alone:
-             * pan_texture_afbc_reswizzle() sits under #if PAN_ARCH == 7 and makes the view R8G8B8A8
-             * with a {Z,Y,X,W} swizzle, so red is read from byte 2. Nothing does that for PAN_ARCH 9,
-             * so the view keeps an identity swizzle and byte 0 -- where a CPU-filled BGRA surface
-             * (IconServices, CoreAnimation) puts blue -- is read as red; green is the middle byte and
-             * survives, which is why only red and blue move. Do here what Bifrost does. Exchanging the
-             * bytes in the IOSurface instead cannot work: the window server samples these surfaces in
-             * place, and a CoreAnimation repaint overwrites whatever the copier wrote (fix 4). */
+            /* A34 (a34icons): a 'BGRA' surface -- IconServices and CoreGraphics decode an icon into
+             * kCVPixelFormatType_32BGRA, blue in byte 0, red in byte 2 -- is sampled with its red read
+             * from byte 2: the view is made R8G8B8A8 with a {Z,Y,X,W} swizzle, what
+             * pan_texture_afbc_reswizzle() does on Bifrost (PAN_ARCH == 7) and what this GPU's own BGRA
+             * component order does for a linear texture -- a34gl-surftest samples a CPU-filled 'BGRA'
+             * surface through EGL and reads its red back correct. Content drawn into a B8G8R8A8 target
+             * lies in the same order (its render path writes the fragment's red to byte 2), so one
+             * swizzle serves both. An earlier fix exchanged the surface's bytes instead, against a sampler
+             * then believed to read byte 0; under this swizzle that double-exchanged them and made the
+             * icons orange -- the exchange is gone from import.cpp and texture.cpp. */
             if (fmt == PIPE_FORMAT_B8G8R8A8_UNORM || fmt == PIPE_FORMAT_B8G8R8A8_SRGB) {
                tmpl.format = util_format_rgb_to_bgr(fmt);
                tmpl.swizzle_r = PIPE_SWIZZLE_Z;
@@ -5176,8 +5176,8 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                if (!a34icons_swizzled) {
                   a34icons_swizzled = true;
                   printf("a34icons: %s now samples as R8G8B8A8 through a {Z,Y,X,W} swizzle, so red "
-                         "is read from byte 2 and blue from byte 0; this GPU does not exchange BGRA "
-                         "when it samples, which is what made the icons orange\n",
+                         "is read from byte 2 and blue from byte 0; 'BGRA' surfaces stay as the CPU "
+                         "filled them and are not exchanged any more\n",
                      fmt == PIPE_FORMAT_B8G8R8A8_SRGB ? "B8G8R8A8_SRGB" : "B8G8R8A8_UNORM");
                }
             }
