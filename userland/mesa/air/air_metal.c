@@ -5150,8 +5150,37 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
           * so a view of this texture is a view for every pipeline that will sample it.
           */
          if (!t->view) {
+            enum pipe_format fmt = texture_format(t);
             struct pipe_sampler_view tmpl = { 0 };
-            u_sampler_view_default_template(&tmpl, t->res, texture_format(t));
+            u_sampler_view_default_template(&tmpl, t->res, fmt);
+            /* A34 (a34icons): a 'BGRA' surface samples with its red and blue exchanged -- the home
+             * screen's icons come out orange. This GPU is a Mali-G68, GPU_ID 0x92041010 ("arch 9.2
+             * product 4"), so Valhall, PAN_ARCH 9, and Panfrost undoes BGRA on Bifrost alone:
+             * pan_texture_afbc_reswizzle() sits under #if PAN_ARCH == 7 and makes the view R8G8B8A8
+             * with a {Z,Y,X,W} swizzle, so red is read from byte 2. Nothing does that for PAN_ARCH 9,
+             * so the view keeps an identity swizzle and byte 0 -- where a CPU-filled BGRA surface
+             * (IconServices, CoreAnimation) puts blue -- is read as red; green is the middle byte and
+             * survives, which is why only red and blue move. Do here what Bifrost does. Exchanging the
+             * bytes in the IOSurface instead cannot work: the window server samples these surfaces in
+             * place, and a CoreAnimation repaint overwrites whatever the copier wrote (fix 4). */
+            if (fmt == PIPE_FORMAT_B8G8R8A8_UNORM || fmt == PIPE_FORMAT_B8G8R8A8_SRGB) {
+               tmpl.format = util_format_rgb_to_bgr(fmt);
+               tmpl.swizzle_r = PIPE_SWIZZLE_Z;
+               tmpl.swizzle_g = PIPE_SWIZZLE_Y;
+               tmpl.swizzle_b = PIPE_SWIZZLE_X;
+               tmpl.swizzle_a = PIPE_SWIZZLE_W;
+               /* The one-shot report the a34road: and a34icons: lines give on the plug-in side:
+                * this is the measurement that the swizzle above really reached a view, so the next
+                * log says whether the fix ran rather than leaving it to the eye. */
+               static bool a34icons_swizzled;
+               if (!a34icons_swizzled) {
+                  a34icons_swizzled = true;
+                  printf("a34icons: %s now samples as R8G8B8A8 through a {Z,Y,X,W} swizzle, so red "
+                         "is read from byte 2 and blue from byte 0; this GPU does not exchange BGRA "
+                         "when it samples, which is what made the icons orange\n",
+                     fmt == PIPE_FORMAT_B8G8R8A8_SRGB ? "B8G8R8A8_SRGB" : "B8G8R8A8_UNORM");
+               }
+            }
             if (t->is_view) {
                /* a view: its own levels and slices, as its own kind of texture */
                tmpl.target = texture_target_of(t->shape.type, t->res->target);
